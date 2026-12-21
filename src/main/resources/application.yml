@@ -1,0 +1,22 @@
+spring:
+  application:
+    name: window-or-aisle-api
+  config:
+    import: "optional:file:./.env[.properties]"
+  datasource:
+    url: ${DB_URL}
+    username: ${DB_USERNAME}
+    password: ${DB_PASSWORD}
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    open-in-view: false
+  jackson:
+    deserialization:
+      accept-float-as-int: false
+
+server:
+  address: 127.0.0.1
+  error:
+    include-stacktrace: never
+    include-message: never
