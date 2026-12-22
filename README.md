@@ -47,6 +47,8 @@ Install a Java 21 JDK, Docker with the Compose plugin, and OpenSSL (for generati
 | `JWT_KEY_ID` | Yes | Key ID (`kid`) placed in issued JWT headers |
 | `AUTH_COOKIE_SECURE` | No (`true`) | Set `false` **only** for local HTTP `localhost` development; must remain `true` under HTTPS in production |
 | `SWAGGER_ENABLED` | No (`false`) | Set `true` locally to enable Swagger UI and OpenAPI JSON; keep `false` in production |
+| `FLIGHT_DETAILS_API` | Optional | URL template for flight details lookup (`{Airline_code}`, `{flight_number}`, `{date(yyyy/MM/dd)}` or `{YYYY}/{MM}/{DD}`) used by `GET /api/v1/flights/search` |
+| `FLIGHT_ROUTE_OPTIONS_API` | Optional | URL template for route lookup (`{origin}`, `{destination}`, `{date(yyyy/MM/dd)}`, formatted as `yyyy/MM/dd`; query params such as `carrierCode` are left untouched) used by `GET /api/v1/flights/search` |
 
 ## Database and Flyway migrations
 
@@ -102,6 +104,7 @@ Stop the test service with `docker compose --profile test stop test-db`. Automat
 | `POST` | `/api/v1/auth/logout` | Revoke current refresh family and clear `refresh_token` cookie | Refresh cookie + CSRF + trusted `Origin` |
 | `GET` | `/api/v1/users/me` | Current user profile fields (`age`, `gender`, `profession`, `interests`), `role`, and derived `profileCompleted` / `missingFields` | Bearer JWT |
 | `PUT` | `/api/v1/users/me/profile` | Create/update authenticated user's profile | Bearer JWT |
+| `GET` | `/api/v1/flights/search` | Look up flight details (`airlineCode` + `flightNumber` + `departureDate`) or route options (`originAirport` + `destinationAirport` + `departureDate`) | Public |
 | `POST` | `/api/v1/travellers/search?page=0&size=20` | Save/reuse itinerary (makes it discoverable) and search matches | Bearer JWT + complete profile |
 
 ### Error codes

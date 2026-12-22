@@ -98,6 +98,7 @@ public class SecurityConfig {
                     }
                 }, org.springframework.web.filter.CorsFilter.class)
                 .authorizeHttpRequests(a -> a.requestMatchers("/api/v1/auth/**","/v3/api-docs/**","/swagger-ui/**","/swagger-ui.html").permitAll()
+                        .requestMatchers(org.springframework.http.HttpMethod.GET, "/api/v1/flights/search").permitAll()
                         .requestMatchers("/api/**").authenticated().anyRequest().denyAll())
                 .exceptionHandling(e -> e.authenticationEntryPoint((q,r,x) -> reject(r,401,"AUTHENTICATION_REQUIRED"))
                         .accessDeniedHandler((q,r,x) -> reject(r,403,

@@ -24,4 +24,10 @@ public class ApiFailure extends RuntimeException {
     public static ApiFailure invalid(String message) {
         return new ApiFailure(HttpStatus.BAD_REQUEST, "VALIDATION_ERROR", message, List.of());
     }
+    public static ApiFailure badGateway(String message) {
+        return new ApiFailure(HttpStatus.BAD_GATEWAY, "FLIGHT_PROVIDER_ERROR", message, List.of());
+    }
+    public static ApiFailure serviceUnavailable(String message) {
+        return new ApiFailure(HttpStatus.SERVICE_UNAVAILABLE, "FLIGHT_PROVIDER_UNAVAILABLE", message, List.of());
+    }
 }
