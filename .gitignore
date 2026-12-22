@@ -1,2 +1,28 @@
 .env/
 .copilot/
+
+PLAN.md
+
+# Maven
+target/
+.mvn/
+
+# IDE
+.idea/
+.vscode/
+*.iml
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+application-local.properties
+application-local.yml
+secrets/
+
+# Logs
+*.log
+
+# OS
+.DS_Store
+Thumbs.db

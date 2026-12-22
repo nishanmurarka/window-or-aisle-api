@@ -1,0 +1,3 @@
+ALTER TABLE user_profiles
+    ADD COLUMN role varchar(20) NOT NULL DEFAULT 'USER_FREE'
+    CHECK (role IN ('ADMIN', 'USER_FREE', 'USER_SUBSCRIBED'));

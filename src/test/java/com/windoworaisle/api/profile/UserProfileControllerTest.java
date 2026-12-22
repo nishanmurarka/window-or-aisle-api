@@ -1,0 +1,44 @@
+package com.windoworaisle.api.profile;
+
+import com.windoworaisle.api.profile.dto.ProfileResponse;
+import com.windoworaisle.api.profile.service.UserProfileService;
+import java.time.Instant;
+import java.util.List;
+import java.util.UUID;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.web.servlet.MockMvc;
+
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+
+class UserProfileControllerTest extends com.windoworaisle.api.DatabaseTest {
+    @Autowired MockMvc mvc;
+    @MockitoBean UserProfileService service;
+
+    @Test
+    void updatesProfile() throws Exception {
+        UUID id = UUID.randomUUID();
+        when(service.update(any(),any())).thenReturn(new ProfileResponse(id, "Alex", 25,
+                null, null, List.of("Travel"), Instant.parse("2026-12-22T00:00:00Z")));
+        mvc.perform(put("/api/v1/users/me/profile").header("Authorization","Bearer "+signer.issue(UUID.randomUUID())).contentType("application/json")
+                        .content("{\"name\":\"Alex\",\"age\":25,\"interests\":[\"Travel\"]}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.interests[0]").value("Travel"));
+    }
+
+    @Test
+    void rejectsInvalidFields() throws Exception {
+        mvc.perform(put("/api/v1/users/me/profile").header("Authorization","Bearer "+signer.issue(UUID.randomUUID())).contentType("application/json")
+                        .content("{\"age\":17,\"interests\":[\"\"]}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errors.name").exists())
+                .andExpect(jsonPath("$.errors.age").exists())
+                .andExpect(jsonPath("$.errors['interests[0]']").exists());
+    }
+}
