@@ -1,0 +1,64 @@
+package com.windoworaisle.api.profile.entity;
+
+import jakarta.persistence.CollectionTable;
+import jakarta.persistence.Column;
+import jakarta.persistence.ElementCollection;
+import jakarta.persistence.Entity;
+import jakarta.persistence.FetchType;
+import jakarta.persistence.Id;
+import jakarta.persistence.JoinColumn;
+import jakarta.persistence.OrderColumn;
+import jakarta.persistence.Table;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+
+@Entity
+@Table(name = "user_profiles")
+public class UserProfile {
+    @Id
+    private UUID id;
+
+    @Column(nullable = false, length = 100)
+    private String name;
+
+    @Column(nullable = false)
+    private Integer age;
+
+    @Column(length = 50)
+    private String gender;
+
+    @Column(length = 100)
+    private String profession;
+
+    @ElementCollection(fetch = FetchType.LAZY)
+    @CollectionTable(name = "user_profile_interests", joinColumns = @JoinColumn(name = "profile_id"))
+    @OrderColumn(name = "interest_index")
+    @Column(name = "interest", nullable = false, length = 50)
+    private List<String> interests = new ArrayList<>();
+
+    @Column(name = "created_at", nullable = false)
+    private Instant createdAt;
+
+    protected UserProfile() {
+    }
+
+    public UserProfile(String name, Integer age, String gender, String profession, List<String> interests) {
+        this.id = UUID.randomUUID();
+        this.name = name;
+        this.age = age;
+        this.gender = gender;
+        this.profession = profession;
+        this.interests = new ArrayList<>(interests);
+        this.createdAt = Instant.now();
+    }
+
+    public UUID getId() { return id; }
+    public String getName() { return name; }
+    public Integer getAge() { return age; }
+    public String getGender() { return gender; }
+    public String getProfession() { return profession; }
+    public List<String> getInterests() { return interests; }
+    public Instant getCreatedAt() { return createdAt; }
+}

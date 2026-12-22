@@ -5,6 +5,7 @@ PLAN.md
 
 # Maven
 target/
+.mvn/
 
 # IDE
 .idea/

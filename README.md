@@ -29,3 +29,21 @@ docker compose --profile test up -d --wait test-db
 ```
 
 Run `.\mvnw.cmd verify` on Windows or `./mvnw verify` on Linux/macOS. The integration tests use the `TEST_DB_*` settings above. The test service stores its data in memory and discards it when stopped. Stop it with `docker compose --profile test stop test-db`. A successful build produces `target/window-or-aisle-api-0.0.1-SNAPSHOT.jar`.
+
+## API and Swagger UI
+
+Open `http://localhost:8080/swagger-ui/index.html` to create a profile interactively. The OpenAPI document is at `http://localhost:8080/v3/api-docs`.
+
+The creation endpoint is `POST /api/v1/profiles` with JSON content. It returns HTTP 201 with a generated UUID and UTC creation time. For example:
+
+```json
+{
+  "name": "Alex Sharma",
+  "age": 25,
+  "gender": "Male",
+  "profession": "Software Engineer",
+  "interests": ["Travel", "Technology", "Music"]
+}
+```
+
+Invalid fields return HTTP 400 with an `errors` object keyed by field name. `gender`, `profession`, and `interests` are optional. This prototype has no profile retrieval endpoint.
