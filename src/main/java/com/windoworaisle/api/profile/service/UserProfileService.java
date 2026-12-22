@@ -5,6 +5,9 @@ import com.windoworaisle.api.profile.dto.ProfileResponse;
 import com.windoworaisle.api.profile.entity.UserProfile;
 import com.windoworaisle.api.profile.repository.UserProfileRepository;
 import java.util.List;
+import java.util.UUID;
+import com.windoworaisle.api.profile.dto.CurrentUser;
+import com.windoworaisle.api.exception.ApiFailure;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -17,10 +20,16 @@ public class UserProfileService {
     }
 
     @Transactional
-    public ProfileResponse create(CreateProfileRequest request) {
+    public ProfileResponse update(UUID id, CreateProfileRequest request) {
         List<String> interests = request.interests() == null ? List.of() : request.interests();
-        UserProfile profile = new UserProfile(request.name(), request.age(), request.gender(),
+        UserProfile profile = repository.findById(id).orElseThrow(ApiFailure::unauthorized);
+        profile.updateProfile(request.name(), request.age(), request.gender(),
                 request.profession(), interests);
         return ProfileResponse.from(repository.save(profile));
+    }
+
+    @Transactional(readOnly = true)
+    public CurrentUser current(UUID id) {
+        return CurrentUser.from(repository.findById(id).orElseThrow(ApiFailure::unauthorized));
     }
 }

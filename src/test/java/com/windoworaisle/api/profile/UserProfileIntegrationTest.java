@@ -16,15 +16,11 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-@SpringBootTest(useMainMethod = SpringBootTest.UseMainMethod.ALWAYS)
-@AutoConfigureMockMvc
-@TestPropertySource(properties = {
-        "spring.datasource.url=${TEST_DB_URL}",
-        "spring.datasource.username=${TEST_DB_USERNAME}",
-        "spring.datasource.password=${TEST_DB_PASSWORD}"
-})
 @Transactional
-class UserProfileIntegrationTest {
+class UserProfileIntegrationTest extends com.windoworaisle.api.DatabaseTest {
+    java.util.UUID id;
+    String bearer;
+    @org.junit.jupiter.api.BeforeEach void login() { id=account(); bearer="Bearer "+signer.issue(id); }
     @Autowired MockMvc mvc;
     @Autowired JdbcTemplate jdbc;
     @Autowired UserProfileRepository repository;
@@ -32,7 +28,7 @@ class UserProfileIntegrationTest {
 
     @Test
     void persistsProfileAndOrderedInterests() throws Exception {
-        String response = mvc.perform(post("/api/v1/profiles").contentType("application/json")
+        String response = mvc.perform(post("/api/v1/profiles").header("Authorization",bearer).contentType("application/json")
                         .content("{\"name\":\"Alex\",\"age\":25,\"interests\":[\"Travel\",\"Music\"]}"))
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.id").isString())
@@ -40,22 +36,24 @@ class UserProfileIntegrationTest {
                 .andReturn().getResponse().getContentAsString();
         entityManager.flush();
         assertThat(response).contains("\"interests\":[\"Travel\",\"Music\"]");
-        assertThat(jdbc.queryForObject("SELECT count(*) FROM user_profiles WHERE name = 'Alex'", Integer.class))
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM user_profiles WHERE id=? AND name = 'Alex'", Integer.class,id))
                 .isEqualTo(1);
-        assertThat(jdbc.queryForList("SELECT interest FROM user_profile_interests ORDER BY interest_index", String.class))
+        assertThat(jdbc.queryForList("SELECT interest FROM user_profile_interests WHERE profile_id=? ORDER BY interest_index", String.class,id))
                 .containsExactly("Travel", "Music");
     }
 
     @Test
     void defaultsOptionalFieldsAndAllowsDuplicateNames() throws Exception {
+        var second = account();
         String body = "{\"name\":\"Sam\",\"age\":120}";
-        mvc.perform(post("/api/v1/profiles").contentType("application/json").content(body))
+        mvc.perform(post("/api/v1/profiles").header("Authorization",bearer).contentType("application/json").content(body))
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.interests").isEmpty());
-        mvc.perform(post("/api/v1/profiles").contentType("application/json").content(body))
+        bearer = "Bearer "+signer.issue(second);
+        mvc.perform(post("/api/v1/profiles").header("Authorization",bearer).contentType("application/json").content(body))
                 .andExpect(status().isCreated());
         entityManager.flush();
-        assertThat(jdbc.queryForObject("SELECT count(*) FROM user_profiles WHERE name = 'Sam'", Integer.class))
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM user_profiles WHERE id IN (?,?) AND name = 'Sam'", Integer.class,id,second))
                 .isEqualTo(2);
     }
 
@@ -69,10 +67,10 @@ class UserProfileIntegrationTest {
                 "{\"name\":\"Alex\",\"age\":25,\"interests\":[\"\"]}"
         };
         for (String body : bodies) {
-            mvc.perform(post("/api/v1/profiles").contentType("application/json").content(body))
+            mvc.perform(post("/api/v1/profiles").header("Authorization",bearer).contentType("application/json").content(body))
                     .andExpect(status().isBadRequest())
                     .andExpect(jsonPath("$.errors").isMap());
         }
-        assertThat(repository.count()).isZero();
+        assertThat(repository.findById(id).orElseThrow().getAge()).isNull();
     }
 }

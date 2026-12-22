@@ -18,6 +18,7 @@ target/
 !.env.example
 application-local.properties
 application-local.yml
+secrets/
 
 # Logs
 *.log

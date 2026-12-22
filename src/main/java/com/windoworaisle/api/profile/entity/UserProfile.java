@@ -20,11 +20,23 @@ public class UserProfile {
     @Id
     private UUID id;
 
-    @Column(nullable = false, length = 100)
+    @Column(length = 100)
     private String name;
 
-    @Column(nullable = false)
+    @Column
     private Integer age;
+
+    private String email;
+    public String getEmail() { return email; }
+
+    public void updateProfile(String name, Integer age, String gender, String profession, List<String> interests) {
+        this.name = name;
+        this.age = age;
+        this.gender = gender;
+        this.profession = profession;
+        this.interests.clear();
+        this.interests.addAll(interests);
+    }
 
     @Column(length = 50)
     private String gender;
