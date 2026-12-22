@@ -41,8 +41,8 @@ public class RefreshTokenService {
                 || !Boolean.TRUE.equals(identity.getEmailVerified()) || identity.getEmail() == null || identity.getEmail().isBlank())
             throw ApiFailure.unauthorized();
         UUID user = db.queryForObject("""
-                INSERT INTO user_profiles(id, issuer, subject, email, provider_name, picture_url, name, created_at, last_login_at)
-                VALUES (?, ?, ?, ?, ?, ?, nullif(left(trim(?), 100), ''), now(), now())
+                INSERT INTO user_profiles(id, issuer, subject, email, provider_name, picture_url, name, role, created_at, last_login_at)
+                VALUES (?, ?, ?, ?, ?, ?, nullif(left(trim(?), 100), ''), 'USER_FREE', now(), now())
                 ON CONFLICT (issuer, subject) DO UPDATE SET email=excluded.email, provider_name=excluded.provider_name,
                     picture_url=excluded.picture_url, last_login_at=clock_timestamp()
                 RETURNING id
@@ -91,8 +91,9 @@ public class RefreshTokenService {
         }
         db.update("UPDATE refresh_tokens SET consumed_at=now() WHERE token_hash=?", hash);
         var next = insert(row.user(), UUID.randomUUID(), row.family(), row.expiry());
-        return Optional.of(new Rotation(next, new Access(jwt.issue(row.user()), "Bearer", TokenService.LIFETIME_SECONDS,
-                profiles.current(row.user()))));
+        CurrentUser current = profiles.current(row.user());
+        return Optional.of(new Rotation(next, new Access(jwt.issue(row.user(), current.role()), "Bearer", TokenService.LIFETIME_SECONDS,
+                current)));
     }
 
     @Transactional

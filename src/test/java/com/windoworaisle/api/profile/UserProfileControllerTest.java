@@ -12,8 +12,7 @@ import org.springframework.test.web.servlet.MockMvc;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.when;
-import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -23,20 +22,19 @@ class UserProfileControllerTest extends com.windoworaisle.api.DatabaseTest {
     @MockitoBean UserProfileService service;
 
     @Test
-    void createsProfile() throws Exception {
+    void updatesProfile() throws Exception {
         UUID id = UUID.randomUUID();
         when(service.update(any(),any())).thenReturn(new ProfileResponse(id, "Alex", 25,
                 null, null, List.of("Travel"), Instant.parse("2026-12-22T00:00:00Z")));
-        mvc.perform(post("/api/v1/profiles").header("Authorization","Bearer "+signer.issue(UUID.randomUUID())).contentType("application/json")
+        mvc.perform(put("/api/v1/users/me/profile").header("Authorization","Bearer "+signer.issue(UUID.randomUUID())).contentType("application/json")
                         .content("{\"name\":\"Alex\",\"age\":25,\"interests\":[\"Travel\"]}"))
-                .andExpect(status().isCreated())
-                .andExpect(header().string("Location", "/api/v1/profiles/" + id))
+                .andExpect(status().isOk())
                 .andExpect(jsonPath("$.interests[0]").value("Travel"));
     }
 
     @Test
     void rejectsInvalidFields() throws Exception {
-        mvc.perform(post("/api/v1/profiles").header("Authorization","Bearer "+signer.issue(UUID.randomUUID())).contentType("application/json")
+        mvc.perform(put("/api/v1/users/me/profile").header("Authorization","Bearer "+signer.issue(UUID.randomUUID())).contentType("application/json")
                         .content("{\"age\":17,\"interests\":[\"\"]}"))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.errors.name").exists())

@@ -105,7 +105,8 @@ class TravellerSearchTest extends DatabaseTest {
                 .content(json.writeValueAsBytes(payload))).andExpect(status().isOk())
                 .andExpect(jsonPath("$.itineraryId").value(empty.itineraryId().toString()))
                 .andExpect(jsonPath("$.travellers[0].email").doesNotExist()).andExpect(jsonPath("$.travellers[0].age").doesNotExist())
-                .andExpect(jsonPath("$.travellers[0].gender").doesNotExist());
+                .andExpect(jsonPath("$.travellers[0].gender").doesNotExist())
+                .andExpect(jsonPath("$.travellers[0].role").doesNotExist());
         db.update("UPDATE itineraries SET discoverable=false WHERE user_id=?",other);
         assertThat(search.search(me,trip(null),0,20).travellers()).isEmpty();
         db.update("UPDATE itineraries SET discoverable=true WHERE user_id=?",other);

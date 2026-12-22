@@ -3,6 +3,7 @@ package com.windoworaisle.api.security;
 import com.windoworaisle.api.exception.ApiFailure;
 import com.windoworaisle.api.profile.dto.CurrentUser;
 import com.windoworaisle.api.profile.entity.UserProfile;
+import com.windoworaisle.api.profile.entity.UserRole;
 import com.windoworaisle.api.profile.service.UserProfileService;
 import java.time.Instant;
 import java.util.List;
@@ -65,6 +66,7 @@ class RefreshTokenServiceUnitTest {
         var incomplete = new UserProfile(" ", null, "  ", "", List.of());
         var status = CurrentUser.from(incomplete);
         assertThat(status.profileCompleted()).isFalse();
+        assertThat(status.role()).isEqualTo(UserRole.USER_FREE);
         assertThat(status.missingFields()).containsExactly("name", "age", "gender", "profession", "interests");
 
         var complete = new UserProfile("Alex", 28, "Private", "Engineer", List.of("Travel"));

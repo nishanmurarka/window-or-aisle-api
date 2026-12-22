@@ -33,8 +33,9 @@ public class SecurityConfig {
         response.setStatus(status);
         response.setContentType("application/json");
         response.setHeader("Cache-Control","no-store");
-        response.getWriter().write("{\"code\":\"" + code + "\",\"message\":\"" +
-                (status == 401 ? "Authentication required." : "Request verification failed.") + "\"}");
+        String message = status == 401 ? "Authentication required."
+                : "FORBIDDEN".equals(code) ? "Access denied." : "Request verification failed.";
+        response.getWriter().write("{\"code\":\"" + code + "\",\"message\":\"" + message + "\"}");
     }
 
     @Bean @Order(1)
@@ -99,9 +100,20 @@ public class SecurityConfig {
                 .authorizeHttpRequests(a -> a.requestMatchers("/api/v1/auth/**","/v3/api-docs/**","/swagger-ui/**","/swagger-ui.html").permitAll()
                         .requestMatchers("/api/**").authenticated().anyRequest().denyAll())
                 .exceptionHandling(e -> e.authenticationEntryPoint((q,r,x) -> reject(r,401,"AUTHENTICATION_REQUIRED"))
-                        .accessDeniedHandler((q,r,x) -> reject(r,403,"CSRF_INVALID")))
-                .oauth2ResourceServer(o -> o.jwt(j -> {}).authenticationEntryPoint((q,r,x) -> reject(r,401,"AUTHENTICATION_REQUIRED")))
+                        .accessDeniedHandler((q,r,x) -> reject(r,403,
+                                x instanceof CsrfException ? "CSRF_INVALID" : "FORBIDDEN")))
+                .oauth2ResourceServer(o -> o.jwt(j -> j.jwtAuthenticationConverter(jwtAuthenticationConverter()))
+                        .authenticationEntryPoint((q,r,x) -> reject(r,401,"AUTHENTICATION_REQUIRED")))
                 .build();
+    }
+
+    private static org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationConverter jwtAuthenticationConverter() {
+        var authorities = new org.springframework.security.oauth2.server.resource.authentication.JwtGrantedAuthoritiesConverter();
+        authorities.setAuthoritiesClaimName("roles");
+        authorities.setAuthorityPrefix("");
+        var converter = new org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationConverter();
+        converter.setJwtGrantedAuthoritiesConverter(authorities);
+        return converter;
     }
 
     private static boolean cookiePost(HttpServletRequest req) {

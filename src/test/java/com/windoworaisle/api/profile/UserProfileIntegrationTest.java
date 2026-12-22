@@ -12,7 +12,7 @@ import org.springframework.transaction.annotation.Transactional;
 import jakarta.persistence.EntityManager;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -28,9 +28,9 @@ class UserProfileIntegrationTest extends com.windoworaisle.api.DatabaseTest {
 
     @Test
     void persistsProfileAndOrderedInterests() throws Exception {
-        String response = mvc.perform(post("/api/v1/profiles").header("Authorization",bearer).contentType("application/json")
+        String response = mvc.perform(put("/api/v1/users/me/profile").header("Authorization",bearer).contentType("application/json")
                         .content("{\"name\":\"Alex\",\"age\":25,\"interests\":[\"Travel\",\"Music\"]}"))
-                .andExpect(status().isCreated())
+                .andExpect(status().isOk())
                 .andExpect(jsonPath("$.id").isString())
                 .andExpect(jsonPath("$.createdAt").isString())
                 .andReturn().getResponse().getContentAsString();
@@ -46,12 +46,12 @@ class UserProfileIntegrationTest extends com.windoworaisle.api.DatabaseTest {
     void defaultsOptionalFieldsAndAllowsDuplicateNames() throws Exception {
         var second = account();
         String body = "{\"name\":\"Sam\",\"age\":120}";
-        mvc.perform(post("/api/v1/profiles").header("Authorization",bearer).contentType("application/json").content(body))
-                .andExpect(status().isCreated())
+        mvc.perform(put("/api/v1/users/me/profile").header("Authorization",bearer).contentType("application/json").content(body))
+                .andExpect(status().isOk())
                 .andExpect(jsonPath("$.interests").isEmpty());
         bearer = "Bearer "+signer.issue(second);
-        mvc.perform(post("/api/v1/profiles").header("Authorization",bearer).contentType("application/json").content(body))
-                .andExpect(status().isCreated());
+        mvc.perform(put("/api/v1/users/me/profile").header("Authorization",bearer).contentType("application/json").content(body))
+                .andExpect(status().isOk());
         entityManager.flush();
         assertThat(jdbc.queryForObject("SELECT count(*) FROM user_profiles WHERE id IN (?,?) AND name = 'Sam'", Integer.class,id,second))
                 .isEqualTo(2);
@@ -67,7 +67,7 @@ class UserProfileIntegrationTest extends com.windoworaisle.api.DatabaseTest {
                 "{\"name\":\"Alex\",\"age\":25,\"interests\":[\"\"]}"
         };
         for (String body : bodies) {
-            mvc.perform(post("/api/v1/profiles").header("Authorization",bearer).contentType("application/json").content(body))
+            mvc.perform(put("/api/v1/users/me/profile").header("Authorization",bearer).contentType("application/json").content(body))
                     .andExpect(status().isBadRequest())
                     .andExpect(jsonPath("$.errors").isMap());
         }

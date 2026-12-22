@@ -125,12 +125,14 @@ class LoginFlowTest extends DatabaseTest {
                 .andExpect(jsonPath("$.expiresIn").value(900))
                 .andExpect(jsonPath("$.user.profileCompleted").value(false))
                 .andExpect(jsonPath("$.user.email").value("mock@example.invalid"))
+                .andExpect(jsonPath("$.user.role").value("USER_FREE"))
                 .andExpect(jsonPath("$.user.missingFields").isArray())
                 .andExpect(jsonPath("$.refreshToken").doesNotExist())
                 .andReturn().getResponse();
         Cookie next=refresh.getCookie("refresh_token");
         assertThat(next.getValue()).isNotEqualTo(initial.getValue());
         var access=json.readTree(refresh.getContentAsString()).get("accessToken").asText();
+        assertThat(SignedJWT.parse(access).getJWTClaimsSet().getStringListClaim("roles")).containsExactly("ROLE_USER_FREE");
         assertThat(refresh.getContentAsString()).doesNotContain(next.getValue());
         assertThat(refresh.getContentAsString()).doesNotContain(lastGoogleIdToken);
 
@@ -150,8 +152,27 @@ class LoginFlowTest extends DatabaseTest {
                 .andExpect(status().isOk());
         mvc.perform(get("/api/v1/users/me").header("Authorization","Bearer "+access))
                 .andExpect(status().isOk())
+                .andExpect(jsonPath("$.role").value("USER_FREE"))
                 .andExpect(jsonPath("$.profileCompleted").value(true))
                 .andExpect(jsonPath("$.missingFields").isEmpty());
+
+        // Promoting role in DB is preserved across repeat login and issued in JWT on next refresh.
+        UUID userId = UUID.fromString(json.readTree(refresh.getContentAsString()).get("user").get("id").asText());
+        assertThatThrownBy(() -> db.update("UPDATE user_profiles SET role='SUPERUSER' WHERE id=?", userId))
+                .isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class);
+        db.update("UPDATE user_profiles SET role='ADMIN' WHERE id=?", userId);
+        tokens.login(google(subject, true));
+        var adminRefresh = mvc.perform(post("/api/v1/auth/refresh").cookie(csrfCookie, next).header("Origin", origin)
+                        .header("X-XSRF-TOKEN", csrf))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.user.role").value("ADMIN"))
+                .andReturn().getResponse();
+        next = adminRefresh.getCookie("refresh_token");
+        String adminAccess = json.readTree(adminRefresh.getContentAsString()).get("accessToken").asText();
+        assertThat(SignedJWT.parse(adminAccess).getJWTClaimsSet().getStringListClaim("roles")).containsExactly("ROLE_ADMIN");
+        mvc.perform(get("/api/v1/users/me").header("Authorization", "Bearer " + adminAccess))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.role").value("ADMIN"));
 
         // Logout revokes family and clears cookie; existing access JWT stays valid until expiry.
         mvc.perform(post("/api/v1/auth/logout").cookie(csrfCookie,next).header("Origin",origin).header("X-XSRF-TOKEN",csrf))
@@ -221,6 +242,16 @@ class LoginFlowTest extends DatabaseTest {
             db.update("UPDATE refresh_tokens SET expires_at=now() WHERE user_id=?",id);
             assertThat(tokens.rotate(expired.raw())).isEmpty();
         }
+    }
+
+    @Test void swaggerUiIncludesAutoAuthScript() throws Exception {
+        mvc.perform(get("/swagger-ui/index.html"))
+                .andExpect(status().isOk())
+                .andExpect(content().string(org.hamcrest.Matchers.containsString("./auto-auth.js")));
+        mvc.perform(get("/swagger-ui/auto-auth.js"))
+                .andExpect(status().isOk())
+                .andExpect(content().contentTypeCompatibleWith("application/javascript"))
+                .andExpect(content().string(org.hamcrest.Matchers.containsString("woa_csrf_token")));
     }
 
     @Test void cookieWritesRequireTrustedOriginAndCsrf() throws Exception {

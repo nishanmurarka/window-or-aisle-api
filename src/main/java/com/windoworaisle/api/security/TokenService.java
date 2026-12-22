@@ -2,6 +2,7 @@ package com.windoworaisle.api.security;
 
 import com.nimbusds.jose.jwk.*;
 import com.nimbusds.jose.jwk.source.ImmutableJWKSet;
+import com.windoworaisle.api.profile.entity.UserRole;
 import java.io.IOException;
 import java.security.interfaces.*;
 import java.time.*;
@@ -38,8 +39,13 @@ public class TokenService {
     JwtEncoder encoder() { return new NimbusJwtEncoder(new ImmutableJWKSet<>(new JWKSet(key))); }
 
     public String issue(UUID userId) {
+        return issue(userId, UserRole.USER_FREE);
+    }
+
+    public String issue(UUID userId, UserRole role) {
         Instant now = Instant.now();
         var claims = JwtClaimsSet.builder().issuer(ISSUER).audience(List.of(AUDIENCE)).subject(userId.toString())
+                .claim("roles", List.of("ROLE_" + role.name()))
                 .issuedAt(now).expiresAt(now.plusSeconds(LIFETIME_SECONDS)).id(UUID.randomUUID().toString()).build();
         var header = JwsHeader.with(SignatureAlgorithm.RS256).keyId(key.getKeyID()).build();
         return encoder().encode(JwtEncoderParameters.from(header, claims)).getTokenValue();

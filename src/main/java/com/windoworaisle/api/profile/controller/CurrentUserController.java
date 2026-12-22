@@ -22,7 +22,7 @@ public class CurrentUserController {
 
     @GetMapping
     @Operation(summary = "Get current user and profile completion status",
-            description = "Returns the authenticated user's ID, name, email, derived profileCompleted flag, and missingFields. Does not require a completed profile.")
+            description = "Returns the authenticated user's ID, name, email, role (ADMIN, USER_FREE, USER_SUBSCRIBED), derived profileCompleted flag, and missingFields. Does not require a completed profile.")
     @ApiResponse(responseCode = "200", description = "Current user details")
     @ApiResponse(responseCode = "401", description = "AUTHENTICATION_REQUIRED — missing or invalid bearer JWT")
     public CurrentUser current(@AuthenticationPrincipal Jwt jwt) {

@@ -56,8 +56,25 @@ Flyway applies versioned migrations automatically on startup, and Hibernate runs
 - `V2__google_identity_and_refresh.sql` — nullable incomplete profile columns, Google identity columns with `UNIQUE (issuer, subject)`, and `refresh_tokens` table with family and expiry indexes
 - `V3__itineraries.sql` — `itineraries` table with route/airline checks, generated `flight_key`, per-user uniqueness constraint, and partial discoverable matching index
 - `V4__itinerary_user_index.sql` — `itinerary_user_idx` index on `itineraries(user_id)`
+- `V5__user_roles.sql` — `role` column on `user_profiles` (`ADMIN`, `USER_FREE`, `USER_SUBSCRIBED`; default `USER_FREE`, preserved across repeat logins and profile updates)
 
 Do not modify migrations already applied to shared environments; add a new versioned migration instead.
+
+## Roles and admin promotion
+
+Every new Google login is created with role `USER_FREE`. Valid values enforced by a database check constraint are `ADMIN`, `USER_FREE`, and `USER_SUBSCRIBED`.
+
+- `role` is returned by `GET /api/v1/users/me` and `POST /api/v1/auth/refresh` (`user.role`), and embedded in the access JWT `roles` claim as `ROLE_ADMIN`, `ROLE_USER_FREE`, or `ROLE_USER_SUBSCRIBED` (mapped into Spring Security authorities).
+- `role` is **never** returned in public traveller search results and cannot be changed via `PUT /api/v1/users/me/profile`.
+- Subsequent Google logins never overwrite `role`.
+
+To promote your own account after signing in once (no email is committed in the repo):
+
+```sql
+UPDATE user_profiles SET role = 'ADMIN' WHERE email = 'your-verified-email@example.com';
+```
+
+Role changes take effect in the access JWT on the next `POST /api/v1/auth/refresh`.
 
 ## Build and test
 
@@ -85,7 +102,6 @@ Stop the test service with `docker compose --profile test stop test-db`. Automat
 | `POST` | `/api/v1/auth/logout` | Revoke current refresh family and clear `refresh_token` cookie | Refresh cookie + CSRF + trusted `Origin` |
 | `GET` | `/api/v1/users/me` | Current user and derived `profileCompleted` / `missingFields` | Bearer JWT |
 | `PUT` | `/api/v1/users/me/profile` | Create/update authenticated user's profile | Bearer JWT |
-| `POST` | `/api/v1/profiles` | Legacy compatibility route; updates authenticated user's profile (prefer `PUT /api/v1/users/me/profile`) | Bearer JWT |
 | `POST` | `/api/v1/travellers/search?page=0&size=20` | Save/reuse itinerary (makes it discoverable) and search matches | Bearer JWT + complete profile |
 
 ### Error codes
@@ -121,8 +137,12 @@ With `SWAGGER_ENABLED=true`:
 - OpenAPI JSON: `http://localhost:8080/v3/api-docs`
 
 Security is never disabled for Swagger. To call protected endpoints from Swagger UI:
-1. Complete browser login (`http://localhost:8080/oauth2/authorization/google`) or obtain an `accessToken` via `GET /api/v1/auth/csrf` + `POST /api/v1/auth/refresh` with credentials.
-2. Click **Authorize** in Swagger UI and paste the application `accessToken` into the `applicationJwt` bearer scheme (Google access/ID tokens are rejected).
+1. Complete browser login (`http://localhost:8080/oauth2/authorization/google`) so your browser holds the HttpOnly `refresh_token` cookie.
+2. Open Swagger UI on the trusted `API_ORIGIN` (e.g., `http://localhost:8080/swagger-ui/index.html`) and click **Authorize** (or an endpoint padlock). When unauthorized, [auto-auth.js](src/main/resources/swagger/auto-auth.js) (enabled only when `SWAGGER_ENABLED=true`) automatically:
+   - Fetches `GET /api/v1/auth/csrf` if `localStorage["woa_csrf_token"]` is not already stored (and refreshes it once if `POST /api/v1/auth/refresh` returns `403`),
+   - Calls `POST /api/v1/auth/refresh` with credentials and `X-XSRF-TOKEN`,
+   - Authorizes Swagger's `applicationJwt` bearer scheme in memory only (the access JWT is never stored in `localStorage`).
+3. If no valid refresh cookie is present (`401`), Swagger falls back to the normal modal where you can paste an application `accessToken` manually (Google access/ID tokens are rejected) or follow the Google sign-in link.
 
 ## Pre-launch scope notes
 

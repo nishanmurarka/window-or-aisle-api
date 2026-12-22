@@ -4,6 +4,8 @@ import jakarta.persistence.CollectionTable;
 import jakarta.persistence.Column;
 import jakarta.persistence.ElementCollection;
 import jakarta.persistence.Entity;
+import jakarta.persistence.EnumType;
+import jakarta.persistence.Enumerated;
 import jakarta.persistence.FetchType;
 import jakarta.persistence.Id;
 import jakarta.persistence.JoinColumn;
@@ -28,6 +30,11 @@ public class UserProfile {
 
     private String email;
     public String getEmail() { return email; }
+
+    @Enumerated(EnumType.STRING)
+    @Column(nullable = false, length = 20)
+    private UserRole role = UserRole.USER_FREE;
+    public UserRole getRole() { return role; }
 
     public void updateProfile(String name, Integer age, String gender, String profession, List<String> interests) {
         this.name = name;
@@ -63,6 +70,7 @@ public class UserProfile {
         this.gender = gender;
         this.profession = profession;
         this.interests = new ArrayList<>(interests);
+        this.role = UserRole.USER_FREE;
         this.createdAt = Instant.now();
     }
 
