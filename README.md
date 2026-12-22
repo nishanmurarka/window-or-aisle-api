@@ -100,7 +100,7 @@ Stop the test service with `docker compose --profile test stop test-db`. Automat
 | `GET` | `/api/v1/auth/csrf` | Obtain cookie-backed CSRF token (`X-XSRF-TOKEN`) | Public |
 | `POST` | `/api/v1/auth/refresh` | Rotate `refresh_token` cookie and return access JWT + current user JSON | Refresh cookie + CSRF + trusted `Origin` |
 | `POST` | `/api/v1/auth/logout` | Revoke current refresh family and clear `refresh_token` cookie | Refresh cookie + CSRF + trusted `Origin` |
-| `GET` | `/api/v1/users/me` | Current user and derived `profileCompleted` / `missingFields` | Bearer JWT |
+| `GET` | `/api/v1/users/me` | Current user profile fields (`age`, `gender`, `profession`, `interests`), `role`, and derived `profileCompleted` / `missingFields` | Bearer JWT |
 | `PUT` | `/api/v1/users/me/profile` | Create/update authenticated user's profile | Bearer JWT |
 | `POST` | `/api/v1/travellers/search?page=0&size=20` | Save/reuse itinerary (makes it discoverable) and search matches | Bearer JWT + complete profile |
 
