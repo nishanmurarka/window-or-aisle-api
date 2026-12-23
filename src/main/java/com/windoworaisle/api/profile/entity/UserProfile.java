@@ -31,6 +31,10 @@ public class UserProfile {
     private String email;
     public String getEmail() { return email; }
 
+    @Column(name = "picture_url")
+    private String pictureUrl;
+    public String getPictureUrl() { return pictureUrl; }
+
     @Enumerated(EnumType.STRING)
     @Column(nullable = false, length = 20)
     private UserRole role = UserRole.USER_FREE;

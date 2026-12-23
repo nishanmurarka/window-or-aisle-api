@@ -62,6 +62,9 @@ Flyway applies versioned migrations automatically on startup, and Hibernate runs
 - `V4__itinerary_user_index.sql` — `itinerary_user_idx` index on `itineraries(user_id)`
 - `V5__user_roles.sql` — `role` column on `user_profiles` (`ADMIN`, `USER_FREE`, `USER_SUBSCRIBED`; default `USER_FREE`, preserved across repeat logins and profile updates)
 - `V6__airports.sql` — `airports` table (`id`, unique 3-letter `iata_code`, nullable `icao_code`, `name`, `city`, `country_code`, `updated_at`) populated idempotently from `src/main/resources/data/airports.csv` (converted from the provided `airports_world` dataset, 1,166 valid 3-letter IATA airports)
+- `V7__flight_instances_and_user_itinerary.sql` — `flight_instances` (unique natural key `(flight_number, departure_date, origin_airport, destination_airport)`) and `user_itinerary` (referencing `user_profiles(id)` UUID and `flight_instances(id)`, unique `(user_id, flight_id)`, status checks, and `idx_itinerary_flight_user (flight_id, user_id)`)
+- `V8__nullable_flight_departure_at.sql` — makes `flight_instances.departure_at` nullable so date-only registrations succeed without a timestamp
+- `V9__drop_legacy_itineraries.sql` — drops the retired legacy `itineraries` table (`DROP TABLE IF EXISTS itineraries;`)
 
 Do not modify migrations already applied to shared environments; add a new versioned migration instead.
 
@@ -109,7 +112,8 @@ Stop the test service with `docker compose --profile test stop test-db`. Automat
 | `PUT` | `/api/v1/users/me/profile` | Create/update authenticated user's profile | Bearer JWT |
 | `GET` | `/api/v1/airports` | Public cached airport directory (`Cache-Control: public, max-age=86400`, content SHA-256 `ETag`, `If-None-Match` → `304`, HTTP compression enabled) | Public |
 | `GET` | `/api/v1/flights/search` | Look up flight details (`airlineCode` + `flightNumber` + `departureDate`) or route options (`originAirport` + `destinationAirport` + `departureDate`) | Public |
-| `POST` | `/api/v1/travellers/search?page=0&size=20` | Save/reuse itinerary (makes it discoverable) and search matches | Bearer JWT + complete profile |
+| `POST` | `/api/v1/itineraries` | Upsert `flight_instances` from date-only request payload (no external provider call) and register `user_itinerary` (`UNVERIFIED`/`ACTIVE`, `isVisible` defaults `false`; duplicate returns `200`, cancelled returns `409`) | Bearer JWT + complete profile |
+| `GET` | `/api/v1/travellers?flightNumber=&departureDate=&originAirport=&destinationAirport=&limit=50&afterUserId=` | Discover visible `ACTIVE` travellers on a flight (including ordered `interests`) via one SQL query with three JOINs (cursor pagination, 5-minute / 1,000-flight in-memory per-flight cache with post-commit eviction on new visible registrations and profile updates, no provider calls, no writes) | Bearer JWT + complete profile |
 
 ### Error codes
 
@@ -117,6 +121,8 @@ Stop the test service with `docker compose --profile test stop test-db`. Automat
 - `403` `PROFILE_INCOMPLETE` — profile missing one or more required fields (`missingFields` included)
 - `403` `CSRF_INVALID` — missing/invalid CSRF token or untrusted `Origin` on cookie-authenticated auth POSTs
 - `400` `VALIDATION_ERROR` — invalid request body, itinerary fields, or pagination
+- `409` `ITINERARY_CANCELLED` — prior registration for this flight was cancelled and is not silently reactivated
+- `502` `FLIGHT_PROVIDER_ERROR` / `503` `FLIGHT_PROVIDER_UNAVAILABLE` — upstream flight provider failure or missing URL configuration
 - `500` `INTERNAL_ERROR` — unexpected failure (no stack traces or internal details)
 
 ## React login, profile completion, and pending-form flow
@@ -132,7 +138,7 @@ Stop the test service with `docker compose --profile test stop test-db`. Automat
    - Store `accessToken` **only in memory** (never `localStorage` or `sessionStorage`). The rotated refresh token stays solely in the HttpOnly cookie and never appears in JSON.
    - Coordinate concurrent refresh calls so only one rotation request runs at a time; on a 401 from a business API, refresh once and retry the failed request at most once.
 5. **Profile gate:** Check `user.profileCompleted` from the refresh response (or `GET /api/v1/users/me`). All five fields (`name`, `age`, `gender`, `profession`, and at least one nonblank `interests` entry) are required. If incomplete, route to the profile completion form, keep the pending travel draft, and submit `PUT /api/v1/users/me/profile`.
-6. **Resubmit search:** Once `profileCompleted` is `true`, restore the pending travel draft and submit `POST /api/v1/travellers/search` with `Authorization: Bearer <accessToken>` (no CSRF header needed on bearer-only endpoints). Clearly inform the user that searching makes their itinerary discoverable to matching travellers and that results are `POTENTIAL_SAME_FLIGHT` matches only (no booking verification).
+6. **Register and discover travellers:** Once `profileCompleted` is `true`, restore the pending travel draft, call `POST /api/v1/itineraries` (with `isVisible: true` if opting in to discovery) and `GET /api/v1/travellers` with `Authorization: Bearer <accessToken>` (no CSRF header needed on bearer-only endpoints). Clearly inform the user that opting in makes their itinerary discoverable to other travellers on the same flight and that registrations are `UNVERIFIED` (no booking verification).
 7. **Logout:** Call `GET /api/v1/auth/csrf` (if needed) then `POST /api/v1/auth/logout` with `credentials: "include"` and `X-XSRF-TOKEN`, and clear the in-memory access token. Existing access JWTs remain valid until their 15-minute expiry.
 
 Note on cookies: Production uses HTTPS with `AUTH_COOKIE_SECURE=true`, `HttpOnly`, `SameSite=Lax`, and `Path=/api/v1/auth`. For local HTTP testing on `localhost`, set `AUTH_COOKIE_SECURE=false` and prefer same-site origins (`localhost` for both frontend and API).
