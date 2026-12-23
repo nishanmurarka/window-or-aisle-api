@@ -49,6 +49,8 @@ Install a Java 21 JDK, Docker with the Compose plugin, and OpenSSL (for generati
 | `SWAGGER_ENABLED` | No (`false`) | Set `true` locally to enable Swagger UI and OpenAPI JSON; keep `false` in production |
 | `FLIGHT_DETAILS_API` | Optional | URL template for flight details lookup (`{Airline_code}`, `{flight_number}`, `{date(yyyy/MM/dd)}` or `{YYYY}/{MM}/{DD}`) used by `GET /api/v1/flights/search` |
 | `FLIGHT_ROUTE_OPTIONS_API` | Optional | URL template for route lookup (`{origin}`, `{destination}`, `{date(yyyy/MM/dd)}`, formatted as `yyyy/MM/dd`; query params such as `carrierCode` are left untouched) used by `GET /api/v1/flights/search` |
+| `AIRPORTS_IMPORT_ON_STARTUP` | No (`true`) | Automatically run idempotent airport CSV ingestion on startup |
+| `AIRPORTS_CSV_PATH` | No (`classpath:data/airports.csv`) | Spring `Resource` path (`classpath:` or `file:`) to the UTF-8 OurAirports CSV dataset |
 
 ## Database and Flyway migrations
 
@@ -59,6 +61,7 @@ Flyway applies versioned migrations automatically on startup, and Hibernate runs
 - `V3__itineraries.sql` — `itineraries` table with route/airline checks, generated `flight_key`, per-user uniqueness constraint, and partial discoverable matching index
 - `V4__itinerary_user_index.sql` — `itinerary_user_idx` index on `itineraries(user_id)`
 - `V5__user_roles.sql` — `role` column on `user_profiles` (`ADMIN`, `USER_FREE`, `USER_SUBSCRIBED`; default `USER_FREE`, preserved across repeat logins and profile updates)
+- `V6__airports.sql` — `airports` table (`id`, unique 3-letter `iata_code`, nullable `icao_code`, `name`, `city`, `country_code`, `updated_at`) populated idempotently from `src/main/resources/data/airports.csv` (converted from the provided `airports_world` dataset, 1,166 valid 3-letter IATA airports)
 
 Do not modify migrations already applied to shared environments; add a new versioned migration instead.
 
@@ -104,6 +107,7 @@ Stop the test service with `docker compose --profile test stop test-db`. Automat
 | `POST` | `/api/v1/auth/logout` | Revoke current refresh family and clear `refresh_token` cookie | Refresh cookie + CSRF + trusted `Origin` |
 | `GET` | `/api/v1/users/me` | Current user profile fields (`age`, `gender`, `profession`, `interests`), `role`, and derived `profileCompleted` / `missingFields` | Bearer JWT |
 | `PUT` | `/api/v1/users/me/profile` | Create/update authenticated user's profile | Bearer JWT |
+| `GET` | `/api/v1/airports` | Public cached airport directory (`Cache-Control: public, max-age=86400`, content SHA-256 `ETag`, `If-None-Match` → `304`, HTTP compression enabled) | Public |
 | `GET` | `/api/v1/flights/search` | Look up flight details (`airlineCode` + `flightNumber` + `departureDate`) or route options (`originAirport` + `destinationAirport` + `departureDate`) | Public |
 | `POST` | `/api/v1/travellers/search?page=0&size=20` | Save/reuse itinerary (makes it discoverable) and search matches | Bearer JWT + complete profile |
 
