@@ -9,6 +9,8 @@ import io.swagger.v3.oas.annotations.media.Schema;
 import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import jakarta.validation.Valid;
 import java.util.UUID;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.web.bind.annotation.*;
@@ -17,16 +19,19 @@ import org.springframework.web.bind.annotation.*;
 @io.swagger.v3.oas.annotations.security.SecurityRequirement(name="applicationJwt")
 @RequestMapping("/api/v1/users/me")
 public class CurrentUserController {
+    private static final Logger log = LoggerFactory.getLogger(CurrentUserController.class);
     private final UserProfileService profiles;
     public CurrentUserController(UserProfileService profiles) { this.profiles = profiles; }
 
     @GetMapping
     @Operation(summary = "Get current user and profile completion status",
-            description = "Returns the authenticated user's ID, name, email, role (ADMIN, USER_FREE, USER_SUBSCRIBED), derived profileCompleted flag, and missingFields. Does not require a completed profile.")
+            description = "Returns the authenticated user's ID, name, email, age, gender, profession, interests, role (ADMIN, USER_FREE, USER_SUBSCRIBED), derived profileCompleted flag, and missingFields. Does not require a completed profile.")
     @ApiResponse(responseCode = "200", description = "Current user details")
     @ApiResponse(responseCode = "401", description = "AUTHENTICATION_REQUIRED — missing or invalid bearer JWT")
     public CurrentUser current(@AuthenticationPrincipal Jwt jwt) {
-        return profiles.current(UUID.fromString(jwt.getSubject()));
+        UUID userId = UUID.fromString(jwt.getSubject());
+        log.info("Fetching current user {}", userId);
+        return profiles.current(userId);
     }
 
     @PutMapping("/profile")

@@ -145,6 +145,10 @@ class LoginFlowTest extends DatabaseTest {
         // Incomplete profile can read /users/me and complete via PUT /users/me/profile.
         mvc.perform(get("/api/v1/users/me").header("Authorization","Bearer "+access))
                 .andExpect(status().isOk())
+                .andExpect(jsonPath("$.age").value(org.hamcrest.Matchers.nullValue()))
+                .andExpect(jsonPath("$.gender").value(org.hamcrest.Matchers.nullValue()))
+                .andExpect(jsonPath("$.profession").value(org.hamcrest.Matchers.nullValue()))
+                .andExpect(jsonPath("$.interests").isEmpty())
                 .andExpect(jsonPath("$.profileCompleted").value(false))
                 .andExpect(jsonPath("$.missingFields[0]").value("age"));
         mvc.perform(put("/api/v1/users/me/profile").header("Authorization","Bearer "+access).contentType("application/json")
@@ -152,6 +156,11 @@ class LoginFlowTest extends DatabaseTest {
                 .andExpect(status().isOk());
         mvc.perform(get("/api/v1/users/me").header("Authorization","Bearer "+access))
                 .andExpect(status().isOk())
+                .andExpect(jsonPath("$.name").value("Mock Traveller"))
+                .andExpect(jsonPath("$.age").value(28))
+                .andExpect(jsonPath("$.gender").value("Private"))
+                .andExpect(jsonPath("$.profession").value("Engineer"))
+                .andExpect(jsonPath("$.interests[0]").value("Travel"))
                 .andExpect(jsonPath("$.role").value("USER_FREE"))
                 .andExpect(jsonPath("$.profileCompleted").value(true))
                 .andExpect(jsonPath("$.missingFields").isEmpty());

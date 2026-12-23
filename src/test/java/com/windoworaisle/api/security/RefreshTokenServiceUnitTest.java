@@ -72,6 +72,10 @@ class RefreshTokenServiceUnitTest {
         var complete = new UserProfile("Alex", 28, "Private", "Engineer", List.of("Travel"));
         var done = CurrentUser.from(complete);
         assertThat(done.profileCompleted()).isTrue();
+        assertThat(done.age()).isEqualTo(28);
+        assertThat(done.gender()).isEqualTo("Private");
+        assertThat(done.profession()).isEqualTo("Engineer");
+        assertThat(done.interests()).containsExactly("Travel");
         assertThat(done.missingFields()).isEmpty();
     }
 }

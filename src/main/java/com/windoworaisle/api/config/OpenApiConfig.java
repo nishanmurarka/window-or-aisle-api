@@ -13,6 +13,6 @@ public class OpenApiConfig {
         return new OpenAPI().info(new Info().title("WindowOrAisle API").version("v1")
                 .description("Backend API for Google OIDC login (browser redirect to /oauth2/authorization/google), "
                         + "CSRF-protected refresh/logout cookies, bearer JWT authentication, passenger profile completion, "
-                        + "and potential same-flight traveller search."));
+                        + "cached public airport directory, flight lookup, and potential same-flight traveller search."));
     }
 }
