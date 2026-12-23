@@ -80,7 +80,8 @@ public class SecurityConfig {
         var trusted = List.of(frontend, apiOrigin);
         var cors = new CorsConfiguration();
         cors.setAllowedOrigins(trusted);
-        cors.setAllowedHeaders(List.of("Authorization","Content-Type","X-XSRF-TOKEN"));
+        cors.setAllowedHeaders(List.of("Authorization","Content-Type","X-XSRF-TOKEN","If-None-Match"));
+        cors.setExposedHeaders(List.of("ETag"));
         cors.setAllowedMethods(List.of("GET","POST","PUT","OPTIONS"));
         cors.setAllowCredentials(true);
         var sources = new UrlBasedCorsConfigurationSource();
@@ -98,7 +99,7 @@ public class SecurityConfig {
                     }
                 }, org.springframework.web.filter.CorsFilter.class)
                 .authorizeHttpRequests(a -> a.requestMatchers("/api/v1/auth/**","/v3/api-docs/**","/swagger-ui/**","/swagger-ui.html").permitAll()
-                        .requestMatchers(org.springframework.http.HttpMethod.GET, "/api/v1/flights/search").permitAll()
+                        .requestMatchers(org.springframework.http.HttpMethod.GET, "/api/v1/flights/search", "/api/v1/airports").permitAll()
                         .requestMatchers("/api/**").authenticated().anyRequest().denyAll())
                 .exceptionHandling(e -> e.authenticationEntryPoint((q,r,x) -> reject(r,401,"AUTHENTICATION_REQUIRED"))
                         .accessDeniedHandler((q,r,x) -> reject(r,403,
