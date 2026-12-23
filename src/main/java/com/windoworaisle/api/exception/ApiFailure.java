@@ -30,4 +30,7 @@ public class ApiFailure extends RuntimeException {
     public static ApiFailure serviceUnavailable(String message) {
         return new ApiFailure(HttpStatus.SERVICE_UNAVAILABLE, "FLIGHT_PROVIDER_UNAVAILABLE", message, List.of());
     }
+    public static ApiFailure conflict(String code, String message) {
+        return new ApiFailure(HttpStatus.CONFLICT, code, message, List.of());
+    }
 }
