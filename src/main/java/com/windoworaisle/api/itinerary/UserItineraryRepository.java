@@ -16,11 +16,13 @@ public interface UserItineraryRepository extends JpaRepository<UserItinerary, Lo
             String gender,
             String pictureUrl,
             VerificationStatus verificationStatus,
+            boolean isVisible,
             String interest) {}
 
     @Query("""
             SELECT new com.windoworaisle.api.itinerary.UserItineraryRepository$TravellerRow(
-                u.id, u.name, u.age, u.profession, u.gender, u.pictureUrl, i.verificationStatus, interest)
+                u.id, u.name, u.age, u.profession, u.gender, u.pictureUrl,
+                i.verificationStatus, i.isVisible, interest)
             FROM FlightInstance f
             JOIN UserItinerary i ON i.flight = f
             JOIN i.user u
@@ -30,10 +32,16 @@ public interface UserItineraryRepository extends JpaRepository<UserItinerary, Lo
               AND f.originAirport = :originAirport
               AND f.destinationAirport = :destinationAirport
               AND i.itineraryStatus = com.windoworaisle.api.itinerary.ItineraryStatus.ACTIVE
-              AND i.isVisible = true
+              AND (
+                  i.isVisible = true
+                  OR i.verificationStatus IN (
+                      com.windoworaisle.api.itinerary.VerificationStatus.DOCUMENT_MATCHED,
+                      com.windoworaisle.api.itinerary.VerificationStatus.VERIFIED
+                  )
+              )
             ORDER BY u.id ASC, INDEX(interest) ASC
             """)
-    List<TravellerRow> findAllVisibleTravellerRows(
+    List<TravellerRow> findFlightDiscoveryRows(
             @Param("flightNumber") String flightNumber,
             @Param("departureDate") LocalDate departureDate,
             @Param("originAirport") String originAirport,

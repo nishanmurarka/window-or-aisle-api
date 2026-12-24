@@ -1,0 +1,10 @@
+# Isolated UAT profile: uses the isolated test database (never falls back to DB_URL/DB_USERNAME/DB_PASSWORD).
+spring:
+  datasource:
+    url: ${TEST_DB_URL}
+    username: ${TEST_DB_USERNAME}
+    password: ${TEST_DB_PASSWORD}
+
+app:
+  verification:
+    validate-schedule: false

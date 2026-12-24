@@ -14,6 +14,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.annotation.Profile;
 import org.springframework.http.MediaType;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.stereotype.Service;
@@ -22,13 +23,13 @@ import org.springframework.web.client.RestClientException;
 import org.springframework.web.util.UriComponentsBuilder;
 
 @Service
-public class FlightLookupService {
+@Profile("!uat")
+public class FlightLookupService implements FlightProvider {
     private static final Logger log = LoggerFactory.getLogger(FlightLookupService.class);
     private static final DateTimeFormatter ROUTE_DATE_FORMAT = DateTimeFormatter.ofPattern("yyyy/MM/dd");
     private static final Duration CACHE_TTL = Duration.ofMinutes(5);
     private static final int MAX_CACHE_ENTRIES = 1500;
 
-    public record LookupResult(String source, JsonNode data) {}
     private record CachedEntry(JsonNode data, Instant expiresAt) {}
 
     private final RestClient client;
@@ -49,6 +50,7 @@ public class FlightLookupService {
         this.client = RestClient.builder().requestFactory(factory).build();
     }
 
+    @Override
     public LookupResult lookup(
             String airlineCode,
             String flightNumber,
@@ -135,6 +137,7 @@ public class FlightLookupService {
         return new LookupResult("FLIGHT_ROUTE_OPTIONS", data);
     }
 
+    @Override
     public void clearCache() {
         cache.clear();
     }
@@ -188,7 +191,7 @@ public class FlightLookupService {
         }
     }
 
-    private static String normalize(String input) {
+    static String normalize(String input) {
         if (input == null) {
             return null;
         }

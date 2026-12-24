@@ -11,9 +11,9 @@ import org.springframework.web.bind.annotation.RestController;
 
 @RestController
 public class FlightSearchController {
-    private final FlightLookupService flightLookup;
+    private final FlightProvider flightLookup;
 
-    public FlightSearchController(FlightLookupService flightLookup) {
+    public FlightSearchController(FlightProvider flightLookup) {
         this.flightLookup = flightLookup;
     }
 
@@ -22,15 +22,17 @@ public class FlightSearchController {
             summary = "Look up flight details or route options",
             description = "Public endpoint for flight lookup before login. Responses are cached in memory for 5 minutes (up to 1,000 entries) "
                     + "and reused by subsequent searches. "
-                    + "If both airlineCode and flightNumber are provided, calls FLIGHT_DETAILS_API "
+                    + "If both airlineCode and flightNumber are provided, looks up flight details via the active FlightProvider "
                     + "(stripping any matching airlineCode prefix from flightNumber). "
-                    + "Otherwise, if both originAirport and destinationAirport are provided, calls FLIGHT_ROUTE_OPTIONS_API "
-                    + "(with date formatted yyyy/MM/dd and configured query params such as carrierCode left untouched). Returns upstream provider JSON unmodified under data.")
-    @ApiResponse(responseCode = "200", description = "Upstream flight data returned")
+                    + "Otherwise, if both originAirport and destinationAirport are provided, looks up route options "
+                    + "(with external provider date formatted yyyy/MM/dd and configured query params such as carrierCode left untouched; "
+                    + "under the uat profile, MockFlightProvider queries flight_instances in the isolated UAT database). "
+                    + "Returns provider JSON under data.")
+    @ApiResponse(responseCode = "200", description = "Flight data returned")
     @ApiResponse(responseCode = "400", description = "VALIDATION_ERROR — missing departureDate or invalid/incomplete flight or route parameters")
     @ApiResponse(responseCode = "502", description = "FLIGHT_PROVIDER_ERROR — upstream flight provider failed or returned an empty response")
     @ApiResponse(responseCode = "503", description = "FLIGHT_PROVIDER_UNAVAILABLE — flight provider URL is not configured")
-    public FlightLookupService.LookupResult lookupFlights(
+    public FlightProvider.LookupResult lookupFlights(
             @Parameter(description = "Airline code (e.g. 6E)", example = "6E")
             @RequestParam(required = false) String airlineCode,
             @Parameter(description = "Flight number with or without airline prefix (e.g. 6E123 or 123)", example = "6E123")

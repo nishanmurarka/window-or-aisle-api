@@ -7,13 +7,13 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.stream.Collectors;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.event.TransactionPhase;
@@ -23,10 +23,14 @@ import org.springframework.transaction.event.TransactionalEventListener;
 public class TravellerDiscoveryService {
     public static final int DEFAULT_LIMIT = 50;
     public static final int MAX_LIMIT = 100;
-    private static final Duration CACHE_TTL = Duration.ofMinutes(5);
+    private static final Duration CACHE_TTL = Duration.ofSeconds(30);
     private static final int MAX_CACHE_ENTRIES = 1000;
 
-    private record CachedFlightTravellers(List<TravellerSummary> travellers, Set<UUID> userIds, Instant expiresAt) {}
+    private record CachedFlightTravellers(
+            List<TravellerSummary> visibleTravellers,
+            Set<UUID> verifiedActiveUserIds,
+            Set<UUID> visibleUserIds,
+            Instant expiresAt) {}
 
     private final UserProfileService profiles;
     private final UserItineraryRepository itineraries;
@@ -63,11 +67,19 @@ public class TravellerDiscoveryService {
             throw ApiFailure.invalid("limit must be between 1 and " + MAX_LIMIT + ".");
         }
 
-        List<TravellerSummary> allVisible = loadFlightTravellers(flightNumber, departureDate, origin, destination);
-        String afterKey = afterUserId == null ? null : afterUserId.toString();
+        CachedFlightTravellers cached = loadFlightTravellers(flightNumber, departureDate, origin, destination);
+        boolean hasOtherTravellers = cached.visibleTravellers().stream()
+                .anyMatch(t -> !currentUserId.equals(t.userId()));
+        if (!hasOtherTravellers) {
+            return new TravellerDiscoveryResponse(List.of(), limit, false, null);
+        }
+
+        // Check caller's own active verification status from the shared per-flight cache (includes is_visible=false).
+        boolean viewerVerified = cached.verifiedActiveUserIds().contains(currentUserId);
+        String afterKey = viewerVerified && afterUserId != null ? afterUserId.toString() : null;
 
         List<TravellerSummary> window = new ArrayList<>(limit + 1);
-        for (TravellerSummary traveller : allVisible) {
+        for (TravellerSummary traveller : cached.visibleTravellers()) {
             if (currentUserId.equals(traveller.userId())) {
                 continue;
             }
@@ -81,34 +93,43 @@ public class TravellerDiscoveryService {
             }
         }
 
+        if (!viewerVerified) {
+            // Redact server-side for unverified/non-registered callers and omit UUID cursor to prevent enumeration.
+            List<LimitedTravellerSummary> limited = window.stream()
+                    .limit(limit)
+                    .map(t -> new LimitedTravellerSummary(t.name(), t.age(), t.profession()))
+                    .toList();
+            return new TravellerDiscoveryResponse(limited, limit, false, null);
+        }
+
         boolean hasNext = window.size() > limit;
         List<TravellerSummary> page = hasNext ? List.copyOf(window.subList(0, limit)) : List.copyOf(window);
         UUID nextCursor = hasNext && !page.isEmpty() ? page.getLast().userId() : null;
         return new TravellerDiscoveryResponse(page, limit, hasNext, nextCursor);
     }
 
-    private List<TravellerSummary> loadFlightTravellers(
+    private CachedFlightTravellers loadFlightTravellers(
             String flightNumber, LocalDate departureDate, String origin, String destination) {
         String key = flightKey(flightNumber, departureDate, origin, destination);
         Instant now = Instant.now();
         CachedFlightTravellers cached = cache.get(key);
         if (cached != null && cached.expiresAt().isAfter(now)) {
-            return cached.travellers();
+            return cached;
         }
         if (cached != null) {
             cache.remove(key, cached);
         }
 
-        List<TravellerSummary> loaded = collapseRows(
-                itineraries.findAllVisibleTravellerRows(flightNumber, departureDate, origin, destination));
-        Set<UUID> userIds = loaded.stream().map(TravellerSummary::userId).collect(Collectors.toUnmodifiableSet());
+        CachedFlightTravellers loaded = buildCacheEntry(
+                itineraries.findFlightDiscoveryRows(flightNumber, departureDate, origin, destination),
+                now.plus(CACHE_TTL));
         if (cache.size() >= MAX_CACHE_ENTRIES) {
             cache.entrySet().removeIf(entry -> !entry.getValue().expiresAt().isAfter(now));
             if (cache.size() >= MAX_CACHE_ENTRIES) {
                 cache.clear();
             }
         }
-        cache.put(key, new CachedFlightTravellers(loaded, userIds, now.plus(CACHE_TTL)));
+        cache.put(key, loaded);
         return loaded;
     }
 
@@ -119,25 +140,36 @@ public class TravellerDiscoveryService {
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
     void onProfileUpdated(ProfileUpdatedEvent event) {
         UUID userId = event.userId();
-        cache.entrySet().removeIf(entry -> entry.getValue().userIds().contains(userId));
+        cache.entrySet().removeIf(entry -> entry.getValue().visibleUserIds().contains(userId));
     }
 
     public void clearCache() {
         cache.clear();
     }
 
-    private static List<TravellerSummary> collapseRows(List<UserItineraryRepository.TravellerRow> rows) {
-        Map<UUID, UserItineraryRepository.TravellerRow> firstByUser = new LinkedHashMap<>();
+    private static CachedFlightTravellers buildCacheEntry(
+            List<UserItineraryRepository.TravellerRow> rows, Instant expiresAt) {
+        Map<UUID, UserItineraryRepository.TravellerRow> visibleFirstByUser = new LinkedHashMap<>();
         Map<UUID, List<String>> interestsByUser = new LinkedHashMap<>();
+        Set<UUID> verifiedActiveUserIds = new HashSet<>();
+
         for (UserItineraryRepository.TravellerRow row : rows) {
-            firstByUser.putIfAbsent(row.userId(), row);
+            if (row.verificationStatus() == VerificationStatus.DOCUMENT_MATCHED
+                    || row.verificationStatus() == VerificationStatus.VERIFIED) {
+                verifiedActiveUserIds.add(row.userId());
+            }
+            if (!row.isVisible()) {
+                continue;
+            }
+            visibleFirstByUser.putIfAbsent(row.userId(), row);
             List<String> interests = interestsByUser.computeIfAbsent(row.userId(), ignored -> new ArrayList<>());
             if (row.interest() != null) {
                 interests.add(row.interest());
             }
         }
-        List<TravellerSummary> summaries = new ArrayList<>(firstByUser.size());
-        for (var entry : firstByUser.entrySet()) {
+
+        List<TravellerSummary> summaries = new ArrayList<>(visibleFirstByUser.size());
+        for (var entry : visibleFirstByUser.entrySet()) {
             UserItineraryRepository.TravellerRow row = entry.getValue();
             summaries.add(new TravellerSummary(
                     row.userId(),
@@ -149,7 +181,11 @@ public class TravellerDiscoveryService {
                     row.verificationStatus(),
                     List.copyOf(interestsByUser.get(entry.getKey()))));
         }
-        return List.copyOf(summaries);
+        return new CachedFlightTravellers(
+                List.copyOf(summaries),
+                Set.copyOf(verifiedActiveUserIds),
+                Set.copyOf(visibleFirstByUser.keySet()),
+                expiresAt);
     }
 
     private static String flightKey(String flightNumber, LocalDate departureDate, String origin, String destination) {

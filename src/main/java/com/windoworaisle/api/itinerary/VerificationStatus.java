@@ -4,5 +4,6 @@ public enum VerificationStatus {
     UNVERIFIED,
     PENDING,
     VERIFIED,
+    DOCUMENT_MATCHED,
     REJECTED
 }

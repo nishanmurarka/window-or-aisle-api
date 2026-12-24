@@ -14,6 +14,10 @@ spring:
   jackson:
     deserialization:
       accept-float-as-int: false
+  servlet:
+    multipart:
+      max-file-size: 5MB
+      max-request-size: 6MB
   security:
     oauth2:
       client:
@@ -40,6 +44,16 @@ app:
   airports:
     import-on-startup: ${AIRPORTS_IMPORT_ON_STARTUP:true}
     csv-path: ${AIRPORTS_CSV_PATH:classpath:data/airports.csv}
+  verification:
+    max-file-bytes: ${TICKET_VERIFY_MAX_FILE_BYTES:5242880}
+    max-pdf-pages: ${TICKET_VERIFY_MAX_PDF_PAGES:5}
+    max-image-pixels: ${TICKET_VERIFY_MAX_IMAGE_PIXELS:25000000}
+    scan-dpi: ${TICKET_VERIFY_SCAN_DPI:150}
+    retry-dpi: ${TICKET_VERIFY_RETRY_DPI:250}
+    scan-timeout-seconds: ${TICKET_VERIFY_SCAN_TIMEOUT_SECONDS:20}
+    max-concurrent-scans: ${TICKET_VERIFY_MAX_CONCURRENT_SCANS:4}
+    rate-limit-per-minute: ${TICKET_VERIFY_RATE_LIMIT_PER_MINUTE:10}
+    validate-schedule: false
 
 springdoc:
   api-docs:

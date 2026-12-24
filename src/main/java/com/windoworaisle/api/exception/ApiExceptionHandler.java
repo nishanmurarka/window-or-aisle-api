@@ -7,8 +7,12 @@ import org.springframework.http.ProblemDetail;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
+import org.springframework.web.bind.MissingServletRequestParameterException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.multipart.MaxUploadSizeExceededException;
+import org.springframework.web.multipart.MultipartException;
+import org.springframework.web.multipart.support.MissingServletRequestPartException;
 
 @RestControllerAdvice
 public class ApiExceptionHandler {
@@ -39,6 +43,28 @@ public class ApiExceptionHandler {
         ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.BAD_REQUEST, "Invalid JSON request.");
         problem.setProperty("code", "VALIDATION_ERROR");
         problem.setProperty("message", "Invalid request.");
+        return ResponseEntity.badRequest().body(problem);
+    }
+
+    @ExceptionHandler(MaxUploadSizeExceededException.class)
+    public ResponseEntity<ProblemDetail> uploadTooLarge() {
+        ProblemDetail problem = ProblemDetail.forStatusAndDetail(
+                HttpStatus.PAYLOAD_TOO_LARGE, "Uploaded file exceeds the maximum allowed size.");
+        problem.setProperty("code", "FILE_TOO_LARGE");
+        problem.setProperty("message", problem.getDetail());
+        return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE).body(problem);
+    }
+
+    @ExceptionHandler({MissingServletRequestPartException.class, MissingServletRequestParameterException.class, MultipartException.class})
+    public ResponseEntity<ProblemDetail> missingOrInvalidPart(Exception exception) {
+        String detail = exception instanceof MissingServletRequestPartException part
+                ? "Required multipart field is missing: " + part.getRequestPartName() + "."
+                : exception instanceof MissingServletRequestParameterException param
+                        ? "Required parameter is missing: " + param.getParameterName() + "."
+                        : "Invalid multipart upload request.";
+        ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.BAD_REQUEST, detail);
+        problem.setProperty("code", "VALIDATION_ERROR");
+        problem.setProperty("message", detail);
         return ResponseEntity.badRequest().body(problem);
     }
 

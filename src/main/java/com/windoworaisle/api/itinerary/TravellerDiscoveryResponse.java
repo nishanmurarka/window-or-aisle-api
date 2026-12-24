@@ -4,7 +4,7 @@ import java.util.List;
 import java.util.UUID;
 
 public record TravellerDiscoveryResponse(
-        List<TravellerSummary> travellers,
+        List<? extends TravellerView> travellers,
         int limit,
         boolean hasNext,
         UUID nextCursor) {}

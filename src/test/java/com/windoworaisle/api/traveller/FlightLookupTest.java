@@ -29,7 +29,7 @@ class FlightLookupTest extends DatabaseTest {
     private static volatile int providerStatus = 200;
 
     @Autowired
-    private FlightLookupService flightLookup;
+    private FlightProvider flightLookup;
 
     @BeforeEach
     void resetCache() {
