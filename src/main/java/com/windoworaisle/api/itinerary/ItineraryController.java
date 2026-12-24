@@ -141,12 +141,15 @@ public class ItineraryController {
             summary = "Discover visible travellers on a flight",
             description = "Requires bearer JWT and a complete profile. Uses a single SQL query with three JOINs on cache miss "
                     + "(including a LEFT JOIN to user_profile_interests, no separate flight ID lookup, no third-party API call, no writes) "
-                    + "and caches visible travellers per flight in memory for 5 minutes "
-                    + "(up to 1,000 flights; evicted after commit on newly visible registrations or profile updates). "
-                    + "Returns all ACTIVE, visible travellers regardless of verification or document match status, excluding the requester "
-                    + "(with name, age, profession, gender, pictureUrl, interests, verificationStatus), "
-                    + "and no email/role/subject/PNR fields. "
-                    + "Supports cursor pagination via afterUserId with limit 1–100 (default 50). "
+                    + "and caches visible travellers plus verified active caller IDs (including isVisible=false) per flight in memory for 5 minutes "
+                    + "(up to 1,000 flights; evicted after commit on any itinerary insert/promotion for that flight or visible profile updates). "
+                    + "Returns all ACTIVE, visible travellers regardless of their verification status, excluding the requester "
+                    + "(no email/role/subject/PNR fields). "
+                    + "Server-side field gating: if the calling user has an ACTIVE DOCUMENT_MATCHED or VERIFIED itinerary on this flight "
+                    + "(even with isVisible=false), returns full TravellerSummary (userId, name, age, profession, gender, pictureUrl, "
+                    + "interests, verificationStatus) with cursor pagination via afterUserId (limit 1–100, default 50). "
+                    + "Otherwise (no itinerary, UNVERIFIED, CANCELLED, or COMPLETED), returns only LimitedTravellerSummary "
+                    + "(name, age, profession) with hasNext=false and nextCursor=null (afterUserId ignored). "
                     + "Note: document matching does not prove passenger identity or booking validity.")
     @ApiResponse(responseCode = "200", description = "Matching visible travellers (empty array when flight is unknown or has no matches)")
     @ApiResponse(responseCode = "400", description = "VALIDATION_ERROR — invalid flight key, missing departureDate, identical airports, or limit outside 1–100")

@@ -11,4 +11,4 @@ public record TravellerSummary(
         String gender,
         String pictureUrl,
         VerificationStatus verificationStatus,
-        List<String> interests) {}
+        List<String> interests) implements TravellerView {}

@@ -124,7 +124,38 @@ class TicketVerificationIntegrationTest extends DatabaseTest {
         assertThat(matchedRes.getResponse().getContentAsString())
                 .doesNotContain(FAKE_NAME, FAKE_PNR, MATCHING_BCBP);
 
-        // Matched + visible user is now discoverable.
+        // Unverified viewer (no itinerary on this flight) sees only name, age, and profession.
+        mvc.perform(get("/api/v1/travellers")
+                        .header("Authorization", "Bearer " + signer.issue(viewer))
+                        .param("flightNumber", "6E643")
+                        .param("departureDate", "2026-12-25")
+                        .param("originAirport", "BLR")
+                        .param("destinationAirport", "CCU"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.travellers.length()").value(1))
+                .andExpect(jsonPath("$.travellers[0].name").value("Real Account Name"))
+                .andExpect(jsonPath("$.travellers[0].age").value(28))
+                .andExpect(jsonPath("$.travellers[0].profession").value("Engineer"))
+                .andExpect(jsonPath("$.travellers[0].userId").doesNotExist())
+                .andExpect(jsonPath("$.travellers[0].gender").doesNotExist())
+                .andExpect(jsonPath("$.travellers[0].pictureUrl").doesNotExist())
+                .andExpect(jsonPath("$.travellers[0].interests").doesNotExist())
+                .andExpect(jsonPath("$.travellers[0].verificationStatus").doesNotExist())
+                .andExpect(jsonPath("$.hasNext").value(false))
+                .andExpect(jsonPath("$.nextCursor").isEmpty());
+
+        // Once viewer verifies their own boarding pass on the same flight (even hidden), full details unlock.
+        mvc.perform(multipart("/api/v1/itineraries/verify")
+                        .file(qrFile(MATCHING_BCBP))
+                        .param("flightNumber", "6E643")
+                        .param("originAirport", "BLR")
+                        .param("destinationAirport", "CCU")
+                        .param("departureDate", "2026-12-25")
+                        .header("Authorization", "Bearer " + signer.issue(viewer)))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.verificationStatus").value("DOCUMENT_MATCHED"))
+                .andExpect(jsonPath("$.isVisible").value(false));
+
         mvc.perform(get("/api/v1/travellers")
                         .header("Authorization", "Bearer " + signer.issue(viewer))
                         .param("flightNumber", "6E643")

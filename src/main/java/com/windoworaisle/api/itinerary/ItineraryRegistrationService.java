@@ -27,7 +27,7 @@ public class ItineraryRegistrationService {
             Instant departureAt,
             Instant arrivalAt) {}
 
-    public record RegistrationOutcome(ItineraryResponse response, boolean created, boolean becameVisible) {}
+    public record RegistrationOutcome(ItineraryResponse response, boolean created, boolean evictCache) {}
     private record ExistingRow(VerificationStatus verificationStatus, ItineraryStatus itineraryStatus, boolean visible) {}
 
     private static final String INSERT_FLIGHT_SQL = """
@@ -192,7 +192,7 @@ public class ItineraryRegistrationService {
                     documentMatched && visible,
                     initialVerifiedAt);
             boolean created = !inserted.isEmpty();
-            boolean becameVisible = false;
+            boolean evictCache = created;
 
             if (!created) {
                 ExistingRow existing = jdbc.queryForObject(
@@ -213,19 +213,17 @@ public class ItineraryRegistrationService {
                         && documentMatched
                         && isPromotable(existing.verificationStatus())) {
                     int updated = jdbc.update(PROMOTE_ITINERARY_SQL, visible, userId, flightId);
-                    if (updated > 0 && visible && !existing.visible()) {
-                        becameVisible = true;
+                    if (updated > 0) {
+                        evictCache = true;
                     }
                 }
-            } else {
-                becameVisible = documentMatched && visible;
             }
 
             ItineraryResponse response = loadItinerary(userId, flightId, !created);
-            return new RegistrationOutcome(response, created, becameVisible);
+            return new RegistrationOutcome(response, created, evictCache);
         });
-        // Evict only after the registration/promotion transaction has committed.
-        if (outcome != null && outcome.becameVisible()) {
+        // Evict only after the registration/promotion transaction has committed (including hidden matched updates).
+        if (outcome != null && outcome.evictCache()) {
             discovery.evictFlight(
                     flight.flightNumber(),
                     flight.departureDate(),

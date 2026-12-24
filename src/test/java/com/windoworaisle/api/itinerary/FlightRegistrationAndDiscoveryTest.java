@@ -359,10 +359,10 @@ class FlightRegistrationAndDiscoveryTest extends DatabaseTest {
         discovery.clearCache();
         clearInvocations(userItineraryRepository);
         SqlRecorder.start();
-        List<UserItineraryRepository.TravellerRow> directRows = userItineraryRepository.findAllVisibleTravellerRows(
+        List<UserItineraryRepository.TravellerRow> directRows = userItineraryRepository.findFlightDiscoveryRows(
                 "6E3451", LocalDate.of(2026, 12, 25), "BLR", "CCU");
         List<String> discoverySql = SqlRecorder.stop();
-        assertThat(directRows).hasSize(6); // requester (1) + visibleVerified (3) + visibleMatched (1) + unverified (1)
+        assertThat(directRows).hasSize(7); // requester (1) + visibleVerified (3) + visibleMatched (1) + unverified (1) + hidden matched (1)
         assertThat(discoverySql).hasSize(1);
         String sqlLower = discoverySql.getFirst().toLowerCase(Locale.ROOT);
         assertThat(sqlLower).startsWith("select ");
@@ -377,16 +377,17 @@ class FlightRegistrationAndDiscoveryTest extends DatabaseTest {
         discovery.discover(visibleVerified, "6E3451", LocalDate.of(2026, 12, 25), "BLR", "CCU", 1, null);
         discovery.discover(requester, "6E3451", LocalDate.of(2026, 12, 25), "BLR", "CCU", 1, expectedOrder.get(0));
         verify(userItineraryRepository, times(1))
-                .findAllVisibleTravellerRows("6E3451", LocalDate.of(2026, 12, 25), "BLR", "CCU");
+                .findFlightDiscoveryRows("6E3451", LocalDate.of(2026, 12, 25), "BLR", "CCU");
 
         // New visible matched registration evicts only that flight after commit so the next GET sees the new traveller.
         UUID lateJoiner = completeUser("LateJoiner", "Scientist");
         registration.registerWithVerification(lateJoiner, reqVisible, true, true);
         assertThat(discovery.discover(requester, "6E3451", LocalDate.of(2026, 12, 25), "BLR", "CCU", 50, null).travellers())
+                .map(TravellerSummary.class::cast)
                 .extracting(TravellerSummary::userId)
                 .contains(lateJoiner);
         verify(userItineraryRepository, times(2))
-                .findAllVisibleTravellerRows("6E3451", LocalDate.of(2026, 12, 25), "BLR", "CCU");
+                .findFlightDiscoveryRows("6E3451", LocalDate.of(2026, 12, 25), "BLR", "CCU");
 
         // Profile update evicts flights containing that user after commit so updated fields & interests appear immediately.
         mvc.perform(put("/api/v1/users/me/profile")
@@ -397,12 +398,80 @@ class FlightRegistrationAndDiscoveryTest extends DatabaseTest {
                                 """))
                 .andExpect(status().isOk());
         assertThat(discovery.discover(requester, "6E3451", LocalDate.of(2026, 12, 25), "BLR", "CCU", 50, null).travellers())
+                .map(TravellerSummary.class::cast)
                 .anyMatch(t -> lateJoiner.equals(t.userId())
                         && "LateUpdated".equals(t.name())
                         && t.age() == 31
                         && List.of("Books", "Music").equals(t.interests()));
         verify(userItineraryRepository, times(3))
-                .findAllVisibleTravellerRows("6E3451", LocalDate.of(2026, 12, 25), "BLR", "CCU");
+                .findFlightDiscoveryRows("6E3451", LocalDate.of(2026, 12, 25), "BLR", "CCU");
+
+        // Caller with NO itinerary on the flight receives only name, age, profession (no UUID cursor/fields).
+        UUID outsider = completeUser("Outsider", "Chef");
+        mvc.perform(get("/api/v1/travellers")
+                        .header("Authorization", "Bearer " + signer.issue(outsider))
+                        .param("flightNumber", "6E3451")
+                        .param("departureDate", "2026-12-25")
+                        .param("originAirport", "BLR")
+                        .param("destinationAirport", "CCU")
+                        .param("limit", "1")
+                        .param("afterUserId", expectedOrder.get(0).toString()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.travellers.length()").value(1))
+                .andExpect(jsonPath("$.travellers[0].name").isString())
+                .andExpect(jsonPath("$.travellers[0].age").value(29))
+                .andExpect(jsonPath("$.travellers[0].profession").isString())
+                .andExpect(jsonPath("$.travellers[0].userId").doesNotExist())
+                .andExpect(jsonPath("$.travellers[0].gender").doesNotExist())
+                .andExpect(jsonPath("$.travellers[0].pictureUrl").doesNotExist())
+                .andExpect(jsonPath("$.travellers[0].interests").doesNotExist())
+                .andExpect(jsonPath("$.travellers[0].verificationStatus").doesNotExist())
+                .andExpect(jsonPath("$.hasNext").value(false))
+                .andExpect(jsonPath("$.nextCursor").isEmpty());
+
+        // Caller with UNVERIFIED itinerary also receives only name, age, profession.
+        mvc.perform(get("/api/v1/travellers")
+                        .header("Authorization", "Bearer " + signer.issue(unverified))
+                        .param("flightNumber", "6E3451")
+                        .param("departureDate", "2026-12-25")
+                        .param("originAirport", "BLR")
+                        .param("destinationAirport", "CCU"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.travellers[0].userId").doesNotExist())
+                .andExpect(jsonPath("$.travellers[0].interests").doesNotExist())
+                .andExpect(jsonPath("$.hasNext").value(false))
+                .andExpect(jsonPath("$.nextCursor").isEmpty());
+
+        // Caller with DOCUMENT_MATCHED itinerary and isVisible=false DOES receive full traveller details.
+        mvc.perform(get("/api/v1/travellers")
+                        .header("Authorization", "Bearer " + signer.issue(hidden))
+                        .param("flightNumber", "6E3451")
+                        .param("departureDate", "2026-12-25")
+                        .param("originAirport", "BLR")
+                        .param("destinationAirport", "CCU"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.travellers[0].userId").isString())
+                .andExpect(jsonPath("$.travellers[0].gender").value("Private"))
+                .andExpect(jsonPath("$.travellers[0].interests").isArray())
+                .andExpect(jsonPath("$.travellers[0].verificationStatus").isString());
+
+        // All three checks above reused the exact same cached flight list (zero extra 3-JOIN queries).
+        verify(userItineraryRepository, times(3))
+                .findFlightDiscoveryRows("6E3451", LocalDate.of(2026, 12, 25), "BLR", "CCU");
+
+        // Hidden DOCUMENT_MATCHED registration for outsider evicts cache after commit and immediately unlocks full view.
+        registration.registerWithVerification(outsider, reqHidden, true, false);
+        mvc.perform(get("/api/v1/travellers")
+                        .header("Authorization", "Bearer " + signer.issue(outsider))
+                        .param("flightNumber", "6E3451")
+                        .param("departureDate", "2026-12-25")
+                        .param("originAirport", "BLR")
+                        .param("destinationAirport", "CCU"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.travellers[0].userId").isString())
+                .andExpect(jsonPath("$.travellers[0].interests").isArray());
+        verify(userItineraryRepository, times(4))
+                .findFlightDiscoveryRows("6E3451", LocalDate.of(2026, 12, 25), "BLR", "CCU");
     }
 
     @Test
@@ -590,7 +659,7 @@ class FlightRegistrationAndDiscoveryTest extends DatabaseTest {
             for (int i = 0; i < 40; i++) {
                 tasks.add(pool.submit(() -> {
                     long start = System.nanoTime();
-                    userItineraryRepository.findAllVisibleTravellerRows(
+                    userItineraryRepository.findFlightDiscoveryRows(
                             targetFlight, targetDate, "BLR", "CCU");
                     latenciesNanos.add(System.nanoTime() - start);
                 }));
