@@ -13,6 +13,7 @@ public record ItineraryResponse(
         Instant departureAt,
         Instant arrivalAt,
         VerificationStatus verificationStatus,
+        VerificationMethod verificationMethod,
         ItineraryStatus itineraryStatus,
         boolean isVisible,
         Instant verifiedAt,

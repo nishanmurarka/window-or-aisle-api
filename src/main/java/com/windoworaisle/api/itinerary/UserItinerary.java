@@ -41,6 +41,10 @@ public class UserItinerary {
     private VerificationStatus verificationStatus = VerificationStatus.UNVERIFIED;
 
     @Enumerated(EnumType.STRING)
+    @Column(name = "verification_method", length = 20)
+    private VerificationMethod verificationMethod;
+
+    @Enumerated(EnumType.STRING)
     @Column(name = "itinerary_status", nullable = false, length = 20)
     private ItineraryStatus itineraryStatus = ItineraryStatus.ACTIVE;
 
@@ -77,6 +81,7 @@ public class UserItinerary {
     public UserProfile getUser() { return user; }
     public FlightInstance getFlight() { return flight; }
     public VerificationStatus getVerificationStatus() { return verificationStatus; }
+    public VerificationMethod getVerificationMethod() { return verificationMethod; }
     public ItineraryStatus getItineraryStatus() { return itineraryStatus; }
     public boolean isVisible() { return isVisible; }
     public Instant getVerifiedAt() { return verifiedAt; }

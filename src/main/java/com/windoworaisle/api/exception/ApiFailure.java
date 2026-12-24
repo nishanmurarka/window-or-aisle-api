@@ -33,4 +33,16 @@ public class ApiFailure extends RuntimeException {
     public static ApiFailure conflict(String code, String message) {
         return new ApiFailure(HttpStatus.CONFLICT, code, message, List.of());
     }
+    public static ApiFailure payloadTooLarge(String message) {
+        return new ApiFailure(HttpStatus.PAYLOAD_TOO_LARGE, "FILE_TOO_LARGE", message, List.of());
+    }
+    public static ApiFailure unsupportedMediaType(String message) {
+        return new ApiFailure(HttpStatus.UNSUPPORTED_MEDIA_TYPE, "UNSUPPORTED_FILE_TYPE", message, List.of());
+    }
+    public static ApiFailure tooManyRequests(String message) {
+        return new ApiFailure(HttpStatus.TOO_MANY_REQUESTS, "RATE_LIMITED", message, List.of());
+    }
+    public static ApiFailure processingUnavailable(String message) {
+        return new ApiFailure(HttpStatus.SERVICE_UNAVAILABLE, "PROCESSING_UNAVAILABLE", message, List.of());
+    }
 }

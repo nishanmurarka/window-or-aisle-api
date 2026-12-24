@@ -145,6 +145,7 @@ class FlightRegistrationAndDiscoveryTest extends DatabaseTest {
                 .andExpect(jsonPath("$.alreadyRegistered").value(true));
 
         // Second user registering same flight shares the exact same flightId.
+        // Direct POST /api/v1/itineraries always forces UNVERIFIED and isVisible=false.
         var u2Res = mvc.perform(post("/api/v1/itineraries")
                         .header("Authorization", "Bearer " + signer.issue(u2))
                         .contentType("application/json")
@@ -153,7 +154,8 @@ class FlightRegistrationAndDiscoveryTest extends DatabaseTest {
                                 """))
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.flightId").value(flightIdDay1))
-                .andExpect(jsonPath("$.isVisible").value(true))
+                .andExpect(jsonPath("$.verificationStatus").value("UNVERIFIED"))
+                .andExpect(jsonPath("$.isVisible").value(false))
                 .andReturn();
         assertThat(json.readTree(u2Res.getResponse().getContentAsString()).get("flightId").asLong()).isEqualTo(flightIdDay1);
 
@@ -225,7 +227,7 @@ class FlightRegistrationAndDiscoveryTest extends DatabaseTest {
                 "CCU",
                 Instant.parse("2026-12-28T06:05:00Z"),
                 Instant.parse("2026-12-28T08:40:00Z"));
-        assertThatThrownBy(() -> registration.persistRegistration(UUID.randomUUID(), rollbackFlight, true))
+        assertThatThrownBy(() -> registration.persistRegistration(UUID.randomUUID(), rollbackFlight, false, false))
                 .isInstanceOf(DataIntegrityViolationException.class);
         assertThat(db.queryForObject(
                 "SELECT count(*) FROM flight_instances WHERE flight_number='6E7777'", Integer.class)).isZero();
@@ -235,7 +237,8 @@ class FlightRegistrationAndDiscoveryTest extends DatabaseTest {
     void discoversOnlyActiveVisibleTravellersWithSingleTwoJoinQueryAndCursorPagination() throws Exception {
         UUID requester = completeUser("Requester", "Analyst");
         UUID visibleVerified = completeUser("VisibleOne", "Engineer", List.of("Travel", "Photography", "Coffee"));
-        UUID visibleUnverified = completeUser("VisibleTwo", "Architect");
+        UUID visibleMatched = completeUser("VisibleTwo", "Architect");
+        UUID unverified = completeUser("UnverifiedUser", "Writer");
         UUID hidden = completeUser("HiddenUser", "Pilot");
         UUID cancelled = completeUser("CancelledUser", "Chef");
         UUID completed = completeUser("CompletedUser", "Teacher");
@@ -245,12 +248,14 @@ class FlightRegistrationAndDiscoveryTest extends DatabaseTest {
         RegisterItineraryRequest reqHidden = new RegisterItineraryRequest(
                 "6E3451", LocalDate.of(2026, 12, 25), "BLR", "CCU", false);
 
-        registration.register(requester, reqVisible);
-        var v1 = registration.register(visibleVerified, reqVisible);
-        registration.register(visibleUnverified, reqVisible);
-        registration.register(hidden, reqHidden);
-        var c1 = registration.register(cancelled, reqVisible);
-        var d1 = registration.register(completed, reqVisible);
+        registration.registerWithVerification(requester, reqVisible, true, true);
+        var v1 = registration.registerWithVerification(visibleVerified, reqVisible, true, true);
+        registration.registerWithVerification(visibleMatched, reqVisible, true, true);
+        var unverifiedReg = registration.register(unverified, reqVisible);
+        db.update("UPDATE user_itinerary SET is_visible=true WHERE id=?", unverifiedReg.response().id());
+        registration.registerWithVerification(hidden, reqHidden, true, false);
+        var c1 = registration.registerWithVerification(cancelled, reqVisible, true, true);
+        var d1 = registration.registerWithVerification(completed, reqVisible, true, true);
 
         db.update("UPDATE user_itinerary SET verification_status='VERIFIED', verified_at=now() WHERE id=?", v1.response().id());
         db.update("UPDATE user_profiles SET picture_url=? WHERE id=?", "https://example.invalid/avatar.png", visibleVerified);
@@ -271,7 +276,8 @@ class FlightRegistrationAndDiscoveryTest extends DatabaseTest {
                 .andExpect(jsonPath("$.nextCursor").isEmpty());
         assertThat(db.queryForObject("SELECT count(*) FROM flight_instances", Integer.class)).isEqualTo(flightsBefore);
 
-        // Full discovery excludes requester, hidden, cancelled, completed and exposes no private fields.
+        // Full discovery excludes requester, hidden, cancelled, completed and includes all ACTIVE visible statuses
+        // (VERIFIED, DOCUMENT_MATCHED, and UNVERIFIED) without exposing private fields.
         var fullRes = mvc.perform(get("/api/v1/travellers")
                         .header("Authorization", "Bearer " + signer.issue(requester))
                         .param("flightNumber", "6e3451")
@@ -279,7 +285,7 @@ class FlightRegistrationAndDiscoveryTest extends DatabaseTest {
                         .param("originAirport", "blr")
                         .param("destinationAirport", "ccu"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.travellers.length()").value(2))
+                .andExpect(jsonPath("$.travellers.length()").value(3))
                 .andExpect(jsonPath("$.hasNext").value(false))
                 .andExpect(jsonPath("$.travellers[0].name").isString())
                 .andExpect(jsonPath("$.travellers[0].age").value(29))
@@ -291,30 +297,34 @@ class FlightRegistrationAndDiscoveryTest extends DatabaseTest {
                 .andExpect(jsonPath("$.travellers[0].pnr").doesNotExist())
                 .andReturn();
 
-        List<UUID> expectedOrder = new ArrayList<>(List.of(visibleVerified, visibleUnverified));
+        List<UUID> expectedOrder = new ArrayList<>(List.of(visibleVerified, visibleMatched, unverified));
         // PostgreSQL sorts UUIDs unsigned, whereas Java's UUID.compareTo is signed.
         expectedOrder.sort(Comparator.comparing(UUID::toString));
         var tree = json.readTree(fullRes.getResponse().getContentAsString());
         assertThat(UUID.fromString(tree.get("travellers").get(0).get("userId").asText())).isEqualTo(expectedOrder.get(0));
         assertThat(UUID.fromString(tree.get("travellers").get(1).get("userId").asText())).isEqualTo(expectedOrder.get(1));
-        String expectedFirstStatus = expectedOrder.get(0).equals(visibleVerified) ? "VERIFIED" : "UNVERIFIED";
+        assertThat(UUID.fromString(tree.get("travellers").get(2).get("userId").asText())).isEqualTo(expectedOrder.get(2));
+        String expectedFirstStatus = expectedOrder.get(0).equals(visibleVerified)
+                ? "VERIFIED"
+                : expectedOrder.get(0).equals(visibleMatched) ? "DOCUMENT_MATCHED" : "UNVERIFIED";
         assertThat(tree.get("travellers").get(0).get("verificationStatus").asText()).isEqualTo(expectedFirstStatus);
         String expectedFirstPicture = expectedOrder.get(0).equals(visibleVerified)
                 ? "https://example.invalid/avatar.png" : null;
         int verifiedIdx = expectedOrder.indexOf(visibleVerified);
-        int unverifiedIdx = expectedOrder.indexOf(visibleUnverified);
+        int unverifiedIdx = expectedOrder.indexOf(visibleMatched);
         assertThat(tree.get("travellers").get(verifiedIdx).get("interests"))
                 .extracting(com.fasterxml.jackson.databind.JsonNode::asText)
                 .containsExactly("Travel", "Photography", "Coffee");
         assertThat(tree.get("travellers").get(unverifiedIdx).get("interests"))
                 .extracting(com.fasterxml.jackson.databind.JsonNode::asText)
                 .containsExactly("Travel");
-        if (expectedFirstPicture == null) {
-            assertThat(tree.get("travellers").get(0).get("pictureUrl").isNull()).isTrue();
-            assertThat(tree.get("travellers").get(1).get("pictureUrl").asText()).isEqualTo("https://example.invalid/avatar.png");
-        } else {
-            assertThat(tree.get("travellers").get(0).get("pictureUrl").asText()).isEqualTo(expectedFirstPicture);
-            assertThat(tree.get("travellers").get(1).get("pictureUrl").isNull()).isTrue();
+        for (int idx = 0; idx < 3; idx++) {
+            if (idx == verifiedIdx) {
+                assertThat(tree.get("travellers").get(idx).get("pictureUrl").asText())
+                        .isEqualTo("https://example.invalid/avatar.png");
+            } else {
+                assertThat(tree.get("travellers").get(idx).get("pictureUrl").isNull()).isTrue();
+            }
         }
 
         // Cursor pagination via limit=1 + afterUserId.
@@ -342,8 +352,8 @@ class FlightRegistrationAndDiscoveryTest extends DatabaseTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.travellers.length()").value(1))
                 .andExpect(jsonPath("$.travellers[0].userId").value(expectedOrder.get(1).toString()))
-                .andExpect(jsonPath("$.hasNext").value(false))
-                .andExpect(jsonPath("$.nextCursor").isEmpty());
+                .andExpect(jsonPath("$.hasNext").value(true))
+                .andExpect(jsonPath("$.nextCursor").value(expectedOrder.get(1).toString()));
 
         // Verify the discovery repository executes EXACTLY 1 SQL SELECT with 3 JOINs (incl. interests) and no N+1 or COUNT.
         discovery.clearCache();
@@ -352,7 +362,7 @@ class FlightRegistrationAndDiscoveryTest extends DatabaseTest {
         List<UserItineraryRepository.TravellerRow> directRows = userItineraryRepository.findAllVisibleTravellerRows(
                 "6E3451", LocalDate.of(2026, 12, 25), "BLR", "CCU");
         List<String> discoverySql = SqlRecorder.stop();
-        assertThat(directRows).hasSize(5); // requester (1) + visibleVerified (3) + visibleUnverified (1)
+        assertThat(directRows).hasSize(6); // requester (1) + visibleVerified (3) + visibleMatched (1) + unverified (1)
         assertThat(discoverySql).hasSize(1);
         String sqlLower = discoverySql.getFirst().toLowerCase(Locale.ROOT);
         assertThat(sqlLower).startsWith("select ");
@@ -369,9 +379,9 @@ class FlightRegistrationAndDiscoveryTest extends DatabaseTest {
         verify(userItineraryRepository, times(1))
                 .findAllVisibleTravellerRows("6E3451", LocalDate.of(2026, 12, 25), "BLR", "CCU");
 
-        // New visible registration evicts only that flight after commit so the next GET sees the new traveller.
+        // New visible matched registration evicts only that flight after commit so the next GET sees the new traveller.
         UUID lateJoiner = completeUser("LateJoiner", "Scientist");
-        registration.register(lateJoiner, reqVisible);
+        registration.registerWithVerification(lateJoiner, reqVisible, true, true);
         assertThat(discovery.discover(requester, "6E3451", LocalDate.of(2026, 12, 25), "BLR", "CCU", 50, null).travellers())
                 .extracting(TravellerSummary::userId)
                 .contains(lateJoiner);
@@ -393,6 +403,51 @@ class FlightRegistrationAndDiscoveryTest extends DatabaseTest {
                         && List.of("Books", "Music").equals(t.interests()));
         verify(userItineraryRepository, times(3))
                 .findAllVisibleTravellerRows("6E3451", LocalDate.of(2026, 12, 25), "BLR", "CCU");
+    }
+
+    @Test
+    void listsOnlyAuthenticatedUsersOwnItinerariesOrderedByDepartureDateDescending() throws Exception {
+        UUID owner = completeUser("Owner", "Engineer");
+        UUID other = completeUser("Other", "Designer");
+
+        // Unauthenticated returns 401.
+        mvc.perform(get("/api/v1/itineraries"))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value("AUTHENTICATION_REQUIRED"));
+
+        // Empty list initially.
+        mvc.perform(get("/api/v1/itineraries")
+                        .header("Authorization", "Bearer " + signer.issue(owner)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$").isArray())
+                .andExpect(jsonPath("$").isEmpty());
+
+        var earlier = registration.register(owner, new RegisterItineraryRequest(
+                "6E101", LocalDate.of(2026, 12, 20), "BLR", "DEL", false));
+        var later = registration.registerWithVerification(owner, new RegisterItineraryRequest(
+                "AI202", LocalDate.of(2026, 12, 28), "BLR", "CCU", true), true, true);
+        registration.register(other, new RegisterItineraryRequest(
+                "QP303", LocalDate.of(2026, 12, 30), "BOM", "BLR", false));
+
+        db.update("UPDATE user_itinerary SET itinerary_status='CANCELLED' WHERE id=?", earlier.response().id());
+
+        // Returns only owner's itineraries (including CANCELLED), newest departureDate first.
+        mvc.perform(get("/api/v1/itineraries")
+                        .header("Authorization", "Bearer " + signer.issue(owner)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.length()").value(2))
+                .andExpect(jsonPath("$[0].id").value(later.response().id()))
+                .andExpect(jsonPath("$[0].flightNumber").value("AI202"))
+                .andExpect(jsonPath("$[0].verificationStatus").value("DOCUMENT_MATCHED"))
+                .andExpect(jsonPath("$[0].verificationMethod").value("BARCODE"))
+                .andExpect(jsonPath("$[0].isVisible").value(true))
+                .andExpect(jsonPath("$[0].alreadyRegistered").value(true))
+                .andExpect(jsonPath("$[1].id").value(earlier.response().id()))
+                .andExpect(jsonPath("$[1].flightNumber").value("6E101"))
+                .andExpect(jsonPath("$[1].itineraryStatus").value("CANCELLED"))
+                .andExpect(jsonPath("$[1].verificationStatus").value("UNVERIFIED"))
+                .andExpect(jsonPath("$[1].verificationMethod").isEmpty())
+                .andExpect(jsonPath("$[1].isVisible").value(false));
     }
 
     @Test

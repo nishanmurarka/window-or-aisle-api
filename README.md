@@ -37,8 +37,7 @@ Install a Java 21 JDK, Docker with the Compose plugin, and OpenSSL (for generati
 | --- | --- | --- |
 | `DB_URL` | Yes | JDBC URL for the development database (`jdbc:postgresql://127.0.0.1:5432/window_or_aisle`) |
 | `DB_USERNAME`, `DB_PASSWORD` | Yes | Development database credentials |
-| `TEST_DB_URL` | Tests | JDBC URL for the isolated test database (`jdbc:postgresql://127.0.0.1:5433/window_or_aisle_test`) |
-| `TEST_DB_USERNAME`, `TEST_DB_PASSWORD` | Tests | Test database credentials |
+| `TEST_DB_URL`, `TEST_DB_USERNAME`, `TEST_DB_PASSWORD` | Tests & `uat` | Isolated PostgreSQL connection for automated tests and the `uat` profile (no fallback to `DB_URL` / `DB_USERNAME` / `DB_PASSWORD`) |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | Yes | Google OAuth 2.0 Web application credentials (tests mock Google) |
 | `FRONTEND_ORIGIN` | Yes | Trusted React origin for CORS, CSRF Origin validation, and OAuth redirects (e.g., `http://localhost:5173`) |
 | `API_ORIGIN` | Yes | Trusted API origin (e.g., `http://localhost:8080`) |
@@ -51,6 +50,13 @@ Install a Java 21 JDK, Docker with the Compose plugin, and OpenSSL (for generati
 | `FLIGHT_ROUTE_OPTIONS_API` | Optional | URL template for route lookup (`{origin}`, `{destination}`, `{date(yyyy/MM/dd)}`, formatted as `yyyy/MM/dd`; query params such as `carrierCode` are left untouched) used by `GET /api/v1/flights/search` |
 | `AIRPORTS_IMPORT_ON_STARTUP` | No (`true`) | Automatically run idempotent airport CSV ingestion on startup |
 | `AIRPORTS_CSV_PATH` | No (`classpath:data/airports.csv`) | Spring `Resource` path (`classpath:` or `file:`) to the UTF-8 OurAirports CSV dataset |
+| `TICKET_VERIFY_MAX_FILE_BYTES` | No (`5242880`) | Maximum uploaded ticket file size (bytes) |
+| `TICKET_VERIFY_MAX_PDF_PAGES` | No (`5`) | Maximum PDF page count accepted for barcode scanning |
+| `TICKET_VERIFY_MAX_IMAGE_PIXELS` | No (`25000000`) | Maximum decoded image or rendered PDF page pixel count |
+| `TICKET_VERIFY_SCAN_DPI` / `TICKET_VERIFY_RETRY_DPI` | No (`150` / `250`) | Initial and fallback PDF rendering DPI (capped by pixel limit) |
+| `TICKET_VERIFY_SCAN_TIMEOUT_SECONDS` | No (`20`) | Maximum processing time per ticket scan |
+| `TICKET_VERIFY_MAX_CONCURRENT_SCANS` | No (`4`) | Global concurrent barcode scan worker cap |
+| `TICKET_VERIFY_RATE_LIMIT_PER_MINUTE` | No (`10`) | Per-user ticket verification attempts per minute |
 
 ## Database and Flyway migrations
 
@@ -65,6 +71,7 @@ Flyway applies versioned migrations automatically on startup, and Hibernate runs
 - `V7__flight_instances_and_user_itinerary.sql` — `flight_instances` (unique natural key `(flight_number, departure_date, origin_airport, destination_airport)`) and `user_itinerary` (referencing `user_profiles(id)` UUID and `flight_instances(id)`, unique `(user_id, flight_id)`, status checks, and `idx_itinerary_flight_user (flight_id, user_id)`)
 - `V8__nullable_flight_departure_at.sql` — makes `flight_instances.departure_at` nullable so date-only registrations succeed without a timestamp
 - `V9__drop_legacy_itineraries.sql` — drops the retired legacy `itineraries` table (`DROP TABLE IF EXISTS itineraries;`)
+- `V10__itinerary_barcode_verification.sql` — adds nullable `verification_method` (`BARCODE`) and extends `ck_verification_status` with `DOCUMENT_MATCHED`
 
 Do not modify migrations already applied to shared environments; add a new versioned migration instead.
 
@@ -112,8 +119,10 @@ Stop the test service with `docker compose --profile test stop test-db`. Automat
 | `PUT` | `/api/v1/users/me/profile` | Create/update authenticated user's profile | Bearer JWT |
 | `GET` | `/api/v1/airports` | Public cached airport directory (`Cache-Control: public, max-age=86400`, content SHA-256 `ETag`, `If-None-Match` → `304`, HTTP compression enabled) | Public |
 | `GET` | `/api/v1/flights/search` | Look up flight details (`airlineCode` + `flightNumber` + `departureDate`) or route options (`originAirport` + `destinationAirport` + `departureDate`) | Public |
-| `POST` | `/api/v1/itineraries` | Upsert `flight_instances` from date-only request payload (no external provider call) and register `user_itinerary` (`UNVERIFIED`/`ACTIVE`, `isVisible` defaults `false`; duplicate returns `200`, cancelled returns `409`) | Bearer JWT + complete profile |
-| `GET` | `/api/v1/travellers?flightNumber=&departureDate=&originAirport=&destinationAirport=&limit=50&afterUserId=` | Discover visible `ACTIVE` travellers on a flight (including ordered `interests`) via one SQL query with three JOINs (cursor pagination, 5-minute / 1,000-flight in-memory per-flight cache with post-commit eviction on new visible registrations and profile updates, no provider calls, no writes) | Bearer JWT + complete profile |
+| `GET` | `/api/v1/itineraries` | List the authenticated user's own itineraries across all statuses (`ACTIVE`, `COMPLETED`, `CANCELLED`), ordered by `departureDate DESC, departureAt DESC NULLS LAST, id DESC` | Bearer JWT |
+| `POST` | `/api/v1/itineraries` | Upsert `flight_instances` from date-only request payload and register hidden `UNVERIFIED` `user_itinerary` (`isVisible` forced `false`; duplicate returns `200`, cancelled returns `409`) | Bearer JWT + complete profile |
+| `POST` | `/api/v1/itineraries/verify` | Upload ticket/boarding pass (`multipart/form-data`: `file`, `flightNumber`, `originAirport`, `destinationAirport`, `departureDate`, optional `isVisible=false`), scan barcodes locally (ZXing + PDFBox + Tika), parse single-segment IATA BCBP (`M1`), match the 4 flight fields (ignoring passenger name and PNR), and register/promote via shared service (`DOCUMENT_MATCHED` + `BARCODE` or `UNVERIFIED`) | Bearer JWT + complete profile |
+| `GET` | `/api/v1/travellers?flightNumber=&departureDate=&originAirport=&destinationAirport=&limit=50&afterUserId=` | Discover all visible `ACTIVE` travellers on a flight regardless of verification status (including ordered `interests`) via one SQL query with three JOINs (cursor pagination, 5-minute / 1,000-flight in-memory per-flight cache with post-commit eviction on newly visible registrations and profile updates, no provider calls, no writes) | Bearer JWT + complete profile |
 
 ### Error codes
 
@@ -122,7 +131,11 @@ Stop the test service with `docker compose --profile test stop test-db`. Automat
 - `403` `CSRF_INVALID` — missing/invalid CSRF token or untrusted `Origin` on cookie-authenticated auth POSTs
 - `400` `VALIDATION_ERROR` — invalid request body, itinerary fields, or pagination
 - `409` `ITINERARY_CANCELLED` — prior registration for this flight was cancelled and is not silently reactivated
+- `413` `FILE_TOO_LARGE` — ticket upload exceeds 5 MB or image/PDF page exceeds pixel cap
+- `415` `UNSUPPORTED_FILE_TYPE` — uploaded file content is not PDF, PNG, or JPEG
+- `429` `RATE_LIMITED` — per-user verification attempt limit exceeded
 - `502` `FLIGHT_PROVIDER_ERROR` / `503` `FLIGHT_PROVIDER_UNAVAILABLE` — upstream flight provider failure or missing URL configuration
+- `503` `PROCESSING_UNAVAILABLE` — ticket scanner busy or timed out
 - `500` `INTERNAL_ERROR` — unexpected failure (no stack traces or internal details)
 
 ## React login, profile completion, and pending-form flow
