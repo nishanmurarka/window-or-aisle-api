@@ -1,0 +1,53 @@
+name: Backend CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: window_or_aisle_test
+          POSTGRES_USER: ci_user
+          POSTGRES_PASSWORD: ci_test_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ci_user -d window_or_aisle_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      TEST_DB_URL: jdbc:postgresql://127.0.0.1:5432/window_or_aisle_test
+      TEST_DB_USERNAME: ci_user
+      TEST_DB_PASSWORD: ci_test_password
+      DB_URL: jdbc:postgresql://127.0.0.1:5432/window_or_aisle_test
+      DB_USERNAME: ci_user
+      DB_PASSWORD: ci_test_password
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      - name: Run tests and package
+        run: mvn -B verify
+
+      - name: Verify production Docker image builds
+        run: docker build -t window-or-aisle-api:ci .
