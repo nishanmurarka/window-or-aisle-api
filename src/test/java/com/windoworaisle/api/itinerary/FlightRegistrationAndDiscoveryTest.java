@@ -12,6 +12,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
@@ -408,6 +409,18 @@ class FlightRegistrationAndDiscoveryTest extends DatabaseTest {
 
         // Caller with NO itinerary on the flight receives only name, age, profession (no UUID cursor/fields).
         UUID outsider = completeUser("Outsider", "Chef");
+        // Limited views ignore the cursor and include the requester and late joiner among the visible users.
+        // UUIDs are generated randomly, so calculate the first row using PostgreSQL's UUID ordering.
+        var expectedLimitedById = Map.of(
+                requester, new LimitedTravellerSummary("Requester", 29, "Analyst"),
+                visibleVerified, new LimitedTravellerSummary("VisibleOne", 29, "Engineer"),
+                visibleMatched, new LimitedTravellerSummary("VisibleTwo", 29, "Architect"),
+                unverified, new LimitedTravellerSummary("UnverifiedUser", 29, "Writer"),
+                lateJoiner, new LimitedTravellerSummary("LateUpdated", 31, "Lead Scientist"));
+        UUID firstLimitedId = expectedLimitedById.keySet().stream()
+                .min(Comparator.comparing(UUID::toString))
+                .orElseThrow();
+        var expectedLimited = expectedLimitedById.get(firstLimitedId);
         mvc.perform(get("/api/v1/travellers")
                         .header("Authorization", "Bearer " + signer.issue(outsider))
                         .param("flightNumber", "6E3451")
@@ -418,9 +431,9 @@ class FlightRegistrationAndDiscoveryTest extends DatabaseTest {
                         .param("afterUserId", expectedOrder.get(0).toString()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.travellers.length()").value(1))
-                .andExpect(jsonPath("$.travellers[0].name").isString())
-                .andExpect(jsonPath("$.travellers[0].age").value(29))
-                .andExpect(jsonPath("$.travellers[0].profession").isString())
+                .andExpect(jsonPath("$.travellers[0].name").value(expectedLimited.name()))
+                .andExpect(jsonPath("$.travellers[0].age").value(expectedLimited.age()))
+                .andExpect(jsonPath("$.travellers[0].profession").value(expectedLimited.profession()))
                 .andExpect(jsonPath("$.travellers[0].userId").doesNotExist())
                 .andExpect(jsonPath("$.travellers[0].gender").doesNotExist())
                 .andExpect(jsonPath("$.travellers[0].pictureUrl").doesNotExist())
