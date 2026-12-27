@@ -30,7 +30,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 class TicketVerificationIntegrationTest extends DatabaseTest {
     private static final String FAKE_NAME = "COMPLETELY/DIFFERENT";
     private static final String FAKE_PNR = "PNR777";
-    private static final LocalDate FLIGHT_DATE = LocalDate.of(2026, 12, 25); // day 359
+    private static final LocalDate FLIGHT_DATE = LocalDate.of(2027, 12, 25); // day 359
     private static final String MATCHING_BCBP = BcbpParserTest.buildBcbp(
             1, FAKE_NAME, FAKE_PNR, "BLR", "CCU", "6E", "0643", "359", "    ", "     ", "");
 
@@ -83,12 +83,14 @@ class TicketVerificationIntegrationTest extends DatabaseTest {
                         .header("Authorization", "Bearer " + signer.issue(user))
                         .contentType("application/json")
                         .content("""
-                                {"flightNumber":"6E643","departureDate":"2026-12-25","originAirport":"BLR","destinationAirport":"CCU","isVisible":true,"verificationStatus":"DOCUMENT_MATCHED"}
+                                {"flightNumber":"6E643","departureDate":"2027-12-25","originAirport":"BLR","destinationAirport":"CCU","isVisible":true,"verificationStatus":"DOCUMENT_MATCHED"}
                                 """))
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.verificationStatus").value("UNVERIFIED"))
                 .andExpect(jsonPath("$.verificationMethod").isEmpty())
                 .andExpect(jsonPath("$.isVisible").value(false))
+                .andExpect(jsonPath("$.discoveryOpen").value(true))
+                .andExpect(jsonPath("$.intentions").isEmpty())
                 .andReturn();
         long itineraryId = json.readTree(initial.getResponse().getContentAsString()).get("id").asLong();
 
@@ -96,10 +98,12 @@ class TicketVerificationIntegrationTest extends DatabaseTest {
         mvc.perform(get("/api/v1/travellers")
                         .header("Authorization", "Bearer " + signer.issue(viewer))
                         .param("flightNumber", "6E643")
-                        .param("departureDate", "2026-12-25")
+                        .param("departureDate", "2027-12-25")
                         .param("originAirport", "BLR")
                         .param("destinationAirport", "CCU"))
                 .andExpect(status().isOk())
+                .andExpect(jsonPath("$.viewerAccess").value("PREVIEW"))
+                .andExpect(jsonPath("$.totalVisibleTravellers").value(0))
                 .andExpect(jsonPath("$.travellers").isEmpty());
 
         // Matching upload with completely different name & leading-zero BCBP flight number promotes the existing row.
@@ -108,7 +112,7 @@ class TicketVerificationIntegrationTest extends DatabaseTest {
                         .param("flightNumber", "6E643")
                         .param("originAirport", "blr")
                         .param("destinationAirport", "ccu")
-                        .param("departureDate", "2026-12-25")
+                        .param("departureDate", "2027-12-25")
                         .param("isVisible", "true")
                         .header("Authorization", "Bearer " + signer.issue(user)))
                 .andExpect(status().isOk())
@@ -120,27 +124,24 @@ class TicketVerificationIntegrationTest extends DatabaseTest {
                 .andExpect(jsonPath("$.verifiedAt").isNotEmpty())
                 .andExpect(jsonPath("$.alreadyRegistered").value(true))
                 .andExpect(jsonPath("$.mismatchedFields").isEmpty())
+                .andExpect(jsonPath("$.discoveryOpen").value(true))
+                .andExpect(jsonPath("$.visibleTravellerCount").value(0))
                 .andReturn();
         assertThat(matchedRes.getResponse().getContentAsString())
                 .doesNotContain(FAKE_NAME, FAKE_PNR, MATCHING_BCBP);
 
-        // Unverified viewer (no itinerary on this flight) sees only name, age, and profession.
+        // Unverified viewer (no itinerary on this flight) sees anonymous aggregate count only.
         mvc.perform(get("/api/v1/travellers")
                         .header("Authorization", "Bearer " + signer.issue(viewer))
                         .param("flightNumber", "6E643")
-                        .param("departureDate", "2026-12-25")
+                        .param("departureDate", "2027-12-25")
                         .param("originAirport", "BLR")
                         .param("destinationAirport", "CCU"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.travellers.length()").value(1))
-                .andExpect(jsonPath("$.travellers[0].name").value("Real Account Name"))
-                .andExpect(jsonPath("$.travellers[0].age").value(28))
-                .andExpect(jsonPath("$.travellers[0].profession").value("Engineer"))
-                .andExpect(jsonPath("$.travellers[0].userId").doesNotExist())
-                .andExpect(jsonPath("$.travellers[0].gender").doesNotExist())
-                .andExpect(jsonPath("$.travellers[0].pictureUrl").doesNotExist())
-                .andExpect(jsonPath("$.travellers[0].interests").doesNotExist())
-                .andExpect(jsonPath("$.travellers[0].verificationStatus").doesNotExist())
+                .andExpect(jsonPath("$.viewerAccess").value("PREVIEW"))
+                .andExpect(jsonPath("$.discoveryOpen").value(true))
+                .andExpect(jsonPath("$.totalVisibleTravellers").value(1))
+                .andExpect(jsonPath("$.travellers").isEmpty())
                 .andExpect(jsonPath("$.hasNext").value(false))
                 .andExpect(jsonPath("$.nextCursor").isEmpty());
 
@@ -150,7 +151,7 @@ class TicketVerificationIntegrationTest extends DatabaseTest {
                         .param("flightNumber", "6E643")
                         .param("originAirport", "BLR")
                         .param("destinationAirport", "CCU")
-                        .param("departureDate", "2026-12-25")
+                        .param("departureDate", "2027-12-25")
                         .header("Authorization", "Bearer " + signer.issue(viewer)))
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.verificationStatus").value("DOCUMENT_MATCHED"))
@@ -159,10 +160,12 @@ class TicketVerificationIntegrationTest extends DatabaseTest {
         mvc.perform(get("/api/v1/travellers")
                         .header("Authorization", "Bearer " + signer.issue(viewer))
                         .param("flightNumber", "6E643")
-                        .param("departureDate", "2026-12-25")
+                        .param("departureDate", "2027-12-25")
                         .param("originAirport", "BLR")
                         .param("destinationAirport", "CCU"))
                 .andExpect(status().isOk())
+                .andExpect(jsonPath("$.viewerAccess").value("FULL"))
+                .andExpect(jsonPath("$.totalVisibleTravellers").value(1))
                 .andExpect(jsonPath("$.travellers.length()").value(1))
                 .andExpect(jsonPath("$.travellers[0].userId").value(user.toString()))
                 .andExpect(jsonPath("$.travellers[0].verificationStatus").value("DOCUMENT_MATCHED"));
@@ -175,7 +178,7 @@ class TicketVerificationIntegrationTest extends DatabaseTest {
                         .param("flightNumber", "6E643")
                         .param("originAirport", "BLR")
                         .param("destinationAirport", "CCU")
-                        .param("departureDate", "2026-12-25")
+                        .param("departureDate", "2027-12-25")
                         .header("Authorization", "Bearer " + signer.issue(user)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.itineraryId").value(itineraryId))
@@ -203,7 +206,7 @@ class TicketVerificationIntegrationTest extends DatabaseTest {
                         .param("flightNumber", "6E643")
                         .param("originAirport", "BLR")
                         .param("destinationAirport", "CCU")
-                        .param("departureDate", "2026-12-25")
+                        .param("departureDate", "2027-12-25")
                         .param("isVisible", "true")
                         .header("Authorization", "Bearer " + signer.issue(u1)))
                 .andExpect(status().isCreated())
@@ -220,7 +223,7 @@ class TicketVerificationIntegrationTest extends DatabaseTest {
                         .param("flightNumber", "6E643")
                         .param("originAirport", "BLR")
                         .param("destinationAirport", "CCU")
-                        .param("departureDate", "2026-12-25")
+                        .param("departureDate", "2027-12-25")
                         .header("Authorization", "Bearer " + signer.issue(u2)))
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.verificationStatus").value("UNVERIFIED"))
@@ -235,7 +238,7 @@ class TicketVerificationIntegrationTest extends DatabaseTest {
                         .param("flightNumber", "6E643")
                         .param("originAirport", "BLR")
                         .param("destinationAirport", "CCU")
-                        .param("departureDate", "2026-12-25")
+                        .param("departureDate", "2027-12-25")
                         .header("Authorization", "Bearer " + signer.issue(completeUser("MultiLegUser"))))
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.verificationStatus").value("UNVERIFIED"))
@@ -259,7 +262,7 @@ class TicketVerificationIntegrationTest extends DatabaseTest {
                         .param("flightNumber", "6E643")
                         .param("originAirport", "BLR")
                         .param("destinationAirport", "CCU")
-                        .param("departureDate", "2026-12-25")
+                        .param("departureDate", "2027-12-25")
                         .header("Authorization", "Bearer " + signer.issue(completeUser("ConflictUser"))))
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.verificationStatus").value("UNVERIFIED"))
@@ -273,7 +276,7 @@ class TicketVerificationIntegrationTest extends DatabaseTest {
                         .param("flightNumber", "6E643")
                         .param("originAirport", "BLR")
                         .param("destinationAirport", "CCU")
-                        .param("departureDate", "2026-12-25")
+                        .param("departureDate", "2027-12-25")
                         .header("Authorization", "Bearer " + signer.issue(u1)))
                 .andExpect(status().isConflict())
                 .andExpect(jsonPath("$.code").value("ITINERARY_CANCELLED"));
@@ -317,7 +320,7 @@ class TicketVerificationIntegrationTest extends DatabaseTest {
                         .param("flightNumber", "6E643")
                         .param("originAirport", "BLR")
                         .param("destinationAirport", "CCU")
-                        .param("departureDate", "2026-12-25"))
+                        .param("departureDate", "2027-12-25"))
                 .andExpect(status().isUnauthorized())
                 .andExpect(jsonPath("$.code").value("AUTHENTICATION_REQUIRED"));
 
@@ -326,7 +329,7 @@ class TicketVerificationIntegrationTest extends DatabaseTest {
                         .param("flightNumber", "6E643")
                         .param("originAirport", "BLR")
                         .param("destinationAirport", "CCU")
-                        .param("departureDate", "2026-12-25")
+                        .param("departureDate", "2027-12-25")
                         .header("Authorization", "Bearer " + signer.issue(incomplete)))
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.code").value("PROFILE_INCOMPLETE"));
@@ -337,7 +340,7 @@ class TicketVerificationIntegrationTest extends DatabaseTest {
                         .param("flightNumber", "6E643")
                         .param("originAirport", "BLR")
                         .param("destinationAirport", "CCU")
-                        .param("departureDate", "2026-12-25")
+                        .param("departureDate", "2027-12-25")
                         .header("Authorization", "Bearer " + signer.issue(complete)))
                 .andExpect(status().isUnsupportedMediaType())
                 .andExpect(jsonPath("$.code").value("UNSUPPORTED_FILE_TYPE"));
@@ -348,7 +351,7 @@ class TicketVerificationIntegrationTest extends DatabaseTest {
                         .param("flightNumber", "6E643")
                         .param("originAirport", "BLR")
                         .param("destinationAirport", "CCU")
-                        .param("departureDate", "2026-12-25")
+                        .param("departureDate", "2027-12-25")
                         .header("Authorization", "Bearer " + signer.issue(complete)))
                 .andExpect(status().isPayloadTooLarge())
                 .andExpect(jsonPath("$.code").value("FILE_TOO_LARGE"));
@@ -359,7 +362,7 @@ class TicketVerificationIntegrationTest extends DatabaseTest {
                         .param("flightNumber", "INVALID")
                         .param("originAirport", "BLR")
                         .param("destinationAirport", "CCU")
-                        .param("departureDate", "2026-12-25")
+                        .param("departureDate", "2027-12-25")
                         .header("Authorization", "Bearer " + signer.issue(complete)))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.code").value("VALIDATION_ERROR"));
@@ -377,7 +380,7 @@ class TicketVerificationIntegrationTest extends DatabaseTest {
                             .param("flightNumber", "6E643")
                             .param("originAirport", "BLR")
                             .param("destinationAirport", "CCU")
-                            .param("departureDate", "2026-12-25")
+                            .param("departureDate", "2027-12-25")
                             .header("Authorization", "Bearer " + signer.issue(complete)))
                     .andExpect(status().isUnsupportedMediaType());
         }
@@ -386,7 +389,7 @@ class TicketVerificationIntegrationTest extends DatabaseTest {
                         .param("flightNumber", "6E643")
                         .param("originAirport", "BLR")
                         .param("destinationAirport", "CCU")
-                        .param("departureDate", "2026-12-25")
+                        .param("departureDate", "2027-12-25")
                         .header("Authorization", "Bearer " + signer.issue(complete)))
                 .andExpect(status().isTooManyRequests())
                 .andExpect(jsonPath("$.code").value("RATE_LIMITED"));

@@ -44,6 +44,13 @@ app:
   airports:
     import-on-startup: ${AIRPORTS_IMPORT_ON_STARTUP:true}
     csv-path: ${AIRPORTS_CSV_PATH:classpath:data/airports.csv}
+  discovery:
+    flight-cache-ttl-seconds: ${DISCOVERY_FLIGHT_CACHE_TTL_SECONDS:30}
+    flight-cache-max-size: ${DISCOVERY_FLIGHT_CACHE_MAX_SIZE:1000}
+    profile-cache-ttl-seconds: ${DISCOVERY_PROFILE_CACHE_TTL_SECONDS:300}
+    profile-cache-max-size: ${DISCOVERY_PROFILE_CACHE_MAX_SIZE:10000}
+    max-cached-flight-candidates: ${DISCOVERY_MAX_CACHED_FLIGHT_CANDIDATES:500}
+    profile-batch-size: ${DISCOVERY_PROFILE_BATCH_SIZE:200}
   verification:
     max-file-bytes: ${TICKET_VERIFY_MAX_FILE_BYTES:5242880}
     max-pdf-pages: ${TICKET_VERIFY_MAX_PDF_PAGES:5}

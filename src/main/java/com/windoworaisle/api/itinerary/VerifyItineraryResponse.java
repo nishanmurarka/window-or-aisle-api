@@ -19,7 +19,12 @@ public record VerifyItineraryResponse(
         boolean alreadyRegistered,
         VerificationOutcome verificationOutcome,
         String reasonCode,
-        List<String> mismatchedFields) {
+        List<String> mismatchedFields,
+        List<TravelIntention> intentions,
+        Instant discoveryClosesAt,
+        DiscoveryCutoffBasis discoveryCutoffBasis,
+        boolean discoveryOpen,
+        int visibleTravellerCount) {
     static VerifyItineraryResponse from(
             ItineraryResponse itinerary,
             VerificationOutcome outcome,
@@ -40,6 +45,11 @@ public record VerifyItineraryResponse(
                 itinerary.alreadyRegistered(),
                 outcome,
                 reasonCode,
-                List.copyOf(mismatchedFields));
+                List.copyOf(mismatchedFields),
+                itinerary.intentions(),
+                itinerary.discoveryClosesAt(),
+                itinerary.discoveryCutoffBasis(),
+                itinerary.discoveryOpen(),
+                itinerary.visibleTravellerCount());
     }
 }

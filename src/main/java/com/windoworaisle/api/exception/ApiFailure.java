@@ -33,6 +33,9 @@ public class ApiFailure extends RuntimeException {
     public static ApiFailure conflict(String code, String message) {
         return new ApiFailure(HttpStatus.CONFLICT, code, message, List.of());
     }
+    public static ApiFailure notFound(String code, String message) {
+        return new ApiFailure(HttpStatus.NOT_FOUND, code, message, List.of());
+    }
     public static ApiFailure payloadTooLarge(String message) {
         return new ApiFailure(HttpStatus.PAYLOAD_TOO_LARGE, "FILE_TOO_LARGE", message, List.of());
     }

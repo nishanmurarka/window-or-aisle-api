@@ -2,6 +2,7 @@ package com.windoworaisle.api.itinerary;
 
 import java.time.Instant;
 import java.time.LocalDate;
+import java.util.List;
 
 public record ItineraryResponse(
         Long id,
@@ -19,4 +20,9 @@ public record ItineraryResponse(
         Instant verifiedAt,
         Instant createdAt,
         Instant updatedAt,
-        boolean alreadyRegistered) {}
+        boolean alreadyRegistered,
+        List<TravelIntention> intentions,
+        Instant discoveryClosesAt,
+        DiscoveryCutoffBasis discoveryCutoffBasis,
+        boolean discoveryOpen,
+        int visibleTravellerCount) {}

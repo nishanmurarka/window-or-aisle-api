@@ -1,47 +1,193 @@
 package com.windoworaisle.api.itinerary;
 
 import com.windoworaisle.api.exception.ApiFailure;
-import com.windoworaisle.api.profile.service.ProfileUpdatedEvent;
-import com.windoworaisle.api.profile.service.UserProfileService;
-import java.time.Duration;
+import com.windoworaisle.api.itinerary.DiscoveryCacheManager.MembershipClosed;
+import com.windoworaisle.api.itinerary.DiscoveryCacheManager.MembershipHit;
+import com.windoworaisle.api.itinerary.DiscoveryCacheManager.MembershipLookupResult;
+import com.windoworaisle.api.itinerary.DiscoveryCacheManager.MembershipOversized;
+import com.windoworaisle.api.itinerary.TravellerRankingService.CandidateMembership;
+import com.windoworaisle.api.itinerary.TravellerRankingService.CandidateProfile;
+import com.windoworaisle.api.itinerary.TravellerRankingService.RankedCandidate;
+import com.windoworaisle.api.itinerary.TravellerRankingService.RankingOutput;
+import java.sql.Array;
+import java.sql.Connection;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.util.ArrayList;
-import java.util.HashSet;
-import java.util.LinkedHashMap;
+import java.util.EnumSet;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
-import org.springframework.transaction.event.TransactionPhase;
-import org.springframework.transaction.event.TransactionalEventListener;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionTemplate;
+import com.windoworaisle.api.profile.service.UserProfileService;
 
 @Service
 public class TravellerDiscoveryService {
+    private static final Logger log = LoggerFactory.getLogger(TravellerDiscoveryService.class);
     public static final int DEFAULT_LIMIT = 50;
     public static final int MAX_LIMIT = 100;
-    private static final Duration CACHE_TTL = Duration.ofSeconds(30);
-    private static final int MAX_CACHE_ENTRIES = 1000;
 
-    private record CachedFlightTravellers(
-            List<TravellerSummary> visibleTravellers,
-            Set<UUID> verifiedActiveUserIds,
-            Set<UUID> visibleUserIds,
-            Instant expiresAt) {}
+    private static final String SELECT_FLIGHT_AND_VIEWER_SQL = """
+            SELECT f.id AS flight_id,
+                   f.departure_date,
+                   f.origin_airport,
+                   f.departure_at,
+                   f.discovery_revision,
+                   i.id AS viewer_itinerary_id,
+                   i.itinerary_status AS viewer_itinerary_status,
+                   i.verification_status AS viewer_verification_status
+            FROM flight_instances f
+            LEFT JOIN user_itinerary i
+              ON i.flight_id = f.id AND i.user_id = ?
+            WHERE f.flight_number = ?
+              AND f.departure_date = ?
+              AND f.origin_airport = ?
+              AND f.destination_airport = ?
+            """;
 
-    private final UserProfileService profiles;
-    private final UserItineraryRepository itineraries;
-    private final ConcurrentHashMap<String, CachedFlightTravellers> cache = new ConcurrentHashMap<>();
+    private static final String SELECT_VIEWER_INTENTIONS_SQL = """
+            SELECT intention FROM user_itinerary_intentions
+            WHERE itinerary_id = ?
+            ORDER BY intention ASC
+            """;
 
-    public TravellerDiscoveryService(UserProfileService profiles, UserItineraryRepository itineraries) {
-        this.profiles = profiles;
-        this.itineraries = itineraries;
+    private static final String COUNT_ELIGIBLE_EXCLUDING_SELF_SQL = """
+            SELECT COUNT(*)::int
+            FROM user_itinerary i
+            WHERE i.flight_id = ?
+              AND i.itinerary_status = 'ACTIVE'
+              AND i.is_visible = TRUE
+              AND i.verification_status IN ('DOCUMENT_MATCHED', 'VERIFIED')
+              AND i.user_id <> ?
+            """;
+
+    private static final String OVERSIZED_RANKED_PAGE_SQL = """
+            WITH eligible AS (
+                SELECT i.user_id, i.id AS itinerary_id, i.verification_status
+                FROM user_itinerary i
+                WHERE i.flight_id = ?
+                  AND i.itinerary_status = 'ACTIVE'
+                  AND i.is_visible = TRUE
+                  AND i.verification_status IN ('DOCUMENT_MATCHED', 'VERIFIED')
+                  AND i.user_id <> ?
+            ),
+            shared_int AS (
+                SELECT e.user_id, COUNT(DISTINCT ui.intention)::int AS cnt
+                FROM eligible e
+                JOIN user_itinerary_intentions ui ON ui.itinerary_id = e.itinerary_id
+                WHERE ui.intention = ANY(?::varchar[])
+                GROUP BY e.user_id
+            ),
+            shared_prof AS (
+                SELECT e.user_id,
+                       COUNT(DISTINCT lower(regexp_replace(upi.interest, '^[[:space:]]+|[[:space:]]+$', '', 'g')))::int AS cnt
+                FROM eligible e
+                JOIN user_profile_interests upi ON upi.profile_id = e.user_id
+                WHERE regexp_replace(upi.interest, '^[[:space:]]+|[[:space:]]+$', '', 'g') <> ''
+                  AND lower(regexp_replace(upi.interest, '^[[:space:]]+|[[:space:]]+$', '', 'g')) = ANY(?::text[])
+                GROUP BY e.user_id
+            ),
+            scored AS (
+                SELECT e.user_id,
+                       e.itinerary_id,
+                       e.verification_status,
+                       COALESCE(si.cnt, 0) AS int_cnt,
+                       COALESCE(sp.cnt, 0) AS prof_cnt
+                FROM eligible e
+                LEFT JOIN shared_int si ON si.user_id = e.user_id
+                LEFT JOIN shared_prof sp ON sp.user_id = e.user_id
+            ),
+            anchor AS (
+                SELECT int_cnt, prof_cnt, user_id FROM scored WHERE user_id = ?::uuid
+            ),
+            paged AS (
+                SELECT s.user_id, s.itinerary_id, s.verification_status, s.int_cnt, s.prof_cnt
+                FROM scored s
+                WHERE ?::uuid IS NULL
+                   OR EXISTS (
+                       SELECT 1 FROM anchor a
+                       WHERE s.int_cnt < a.int_cnt
+                          OR (s.int_cnt = a.int_cnt AND s.prof_cnt < a.prof_cnt)
+                          OR (s.int_cnt = a.int_cnt AND s.prof_cnt = a.prof_cnt AND s.user_id > a.user_id)
+                   )
+                ORDER BY s.int_cnt DESC, s.prof_cnt DESC, s.user_id ASC
+                LIMIT ?
+            )
+            SELECT (SELECT COUNT(*)::int FROM eligible) AS total_count,
+                   (?::uuid IS NOT NULL AND EXISTS(SELECT 1 FROM anchor)) AS anchor_found,
+                   p.user_id,
+                   p.itinerary_id,
+                   p.verification_status,
+                   p.int_cnt,
+                   p.prof_cnt
+            FROM (SELECT 1) base
+            LEFT JOIN paged p ON TRUE
+            ORDER BY p.int_cnt DESC NULLS LAST, p.prof_cnt DESC NULLS LAST, p.user_id ASC NULLS LAST
+            """;
+
+    private record FlightAndViewer(
+            long flightId,
+            LocalDate departureDate,
+            String originAirport,
+            Instant departureAt,
+            long revision,
+            Long viewerItineraryId,
+            ItineraryStatus viewerItineraryStatus,
+            VerificationStatus viewerVerificationStatus) {
+        boolean viewerHasFullAccess() {
+            return viewerItineraryId != null
+                    && viewerItineraryStatus == ItineraryStatus.ACTIVE
+                    && TripEligibilityService.isVerifiedOrMatched(viewerVerificationStatus);
+        }
     }
 
-    @Transactional(readOnly = true)
+    private record OversizedRow(
+            long itineraryId,
+            UUID userId,
+            VerificationStatus verificationStatus,
+            int intCount,
+            int profCount) {}
+
+    private record OversizedResult(
+            int totalCount,
+            boolean anchorFound,
+            List<OversizedRow> rows) {}
+
+    private final UserProfileService profiles;
+    private final JdbcTemplate jdbc;
+    private final TransactionTemplate readOnlyRepeatableTx;
+    private final TripEligibilityService eligibilityService;
+    private final DiscoveryCacheManager caches;
+    private final TravellerRankingService ranking;
+    private final DiscoveryMetrics metrics;
+
+    public TravellerDiscoveryService(
+            UserProfileService profiles,
+            JdbcTemplate jdbc,
+            PlatformTransactionManager transactionManager,
+            TripEligibilityService eligibilityService,
+            DiscoveryCacheManager caches,
+            TravellerRankingService ranking,
+            DiscoveryMetrics metrics) {
+        this.profiles = profiles;
+        this.jdbc = jdbc;
+        this.readOnlyRepeatableTx = new TransactionTemplate(transactionManager);
+        this.readOnlyRepeatableTx.setReadOnly(true);
+        this.readOnlyRepeatableTx.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
+        this.eligibilityService = eligibilityService;
+        this.caches = caches;
+        this.ranking = ranking;
+        this.metrics = metrics;
+    }
+
     public TravellerDiscoveryResponse discover(
             UUID currentUserId,
             String rawFlightNumber,
@@ -50,6 +196,7 @@ public class TravellerDiscoveryService {
             String rawDestination,
             int limit,
             UUID afterUserId) {
+        long requestStart = System.nanoTime();
         var current = profiles.current(currentUserId);
         if (!current.profileCompleted()) {
             throw ApiFailure.incomplete(current.missingFields());
@@ -67,129 +214,482 @@ public class TravellerDiscoveryService {
             throw ApiFailure.invalid("limit must be between 1 and " + MAX_LIMIT + ".");
         }
 
-        CachedFlightTravellers cached = loadFlightTravellers(flightNumber, departureDate, origin, destination);
-        boolean hasOtherTravellers = cached.visibleTravellers().stream()
-                .anyMatch(t -> !currentUserId.equals(t.userId()));
-        if (!hasOtherTravellers) {
-            return new TravellerDiscoveryResponse(List.of(), limit, false, null);
+        TravellerDiscoveryResponse response = executeDiscover(
+                currentUserId,
+                current.interests(),
+                flightNumber,
+                departureDate,
+                origin,
+                destination,
+                limit,
+                afterUserId,
+                0);
+        long totalElapsed = System.nanoTime() - requestStart;
+        metrics.recordRequest(response.viewerAccess(), totalElapsed);
+        log.debug(
+                "Discovery completed: access={} open={} total={} returned={} hasNext={} elapsedMs={}",
+                response.viewerAccess(),
+                response.discoveryOpen(),
+                response.totalVisibleTravellers(),
+                response.travellers().size(),
+                response.hasNext(),
+                totalElapsed / 1_000_000L);
+        return response;
+    }
+
+    private TravellerDiscoveryResponse executeDiscover(
+            UUID currentUserId,
+            List<String> viewerInterests,
+            String flightNumber,
+            LocalDate departureDate,
+            String origin,
+            String destination,
+            int limit,
+            UUID afterUserId,
+            int attempt) {
+        long eligStart = System.nanoTime();
+        FlightAndViewer context = readFlightAndViewer(currentUserId, flightNumber, departureDate, origin, destination);
+        metrics.recordEligibility(System.nanoTime() - eligStart);
+
+        if (context == null) {
+            boolean unknownWindowOpen = eligibilityService
+                    .evaluate(departureDate, null, origin, ItineraryStatus.ACTIVE)
+                    .discoveryOpen();
+            return new TravellerDiscoveryResponse(
+                    List.of(), limit, false, null, unknownWindowOpen, null, null, ViewerAccess.PREVIEW, 0);
         }
 
-        // Check caller's own active verification status from the shared per-flight cache (includes is_visible=false).
-        boolean viewerVerified = cached.verifiedActiveUserIds().contains(currentUserId);
-        String afterKey = viewerVerified && afterUserId != null ? afterUserId.toString() : null;
-
-        List<TravellerSummary> window = new ArrayList<>(limit + 1);
-        for (TravellerSummary traveller : cached.visibleTravellers()) {
-            if (currentUserId.equals(traveller.userId())) {
-                continue;
-            }
-            // Match PostgreSQL's unsigned UUID ordering rather than Java's signed UUID.compareTo.
-            if (afterKey != null && traveller.userId().toString().compareTo(afterKey) <= 0) {
-                continue;
-            }
-            window.add(traveller);
-            if (window.size() > limit) {
-                break;
-            }
+        TripEligibilityService.TripEligibility flightEligibility = eligibilityService.evaluate(
+                context.departureDate(), context.departureAt(), context.originAirport(), ItineraryStatus.ACTIVE);
+        if (!flightEligibility.discoveryOpen()) {
+            return closedResponse(limit, flightEligibility);
         }
 
-        if (!viewerVerified) {
-            // Redact server-side for unverified/non-registered callers and omit UUID cursor to prevent enumeration.
-            List<LimitedTravellerSummary> limited = window.stream()
-                    .limit(limit)
-                    .map(t -> new LimitedTravellerSummary(t.name(), t.age(), t.profession()))
-                    .toList();
-            return new TravellerDiscoveryResponse(limited, limit, false, null);
+        if (!context.viewerHasFullAccess()) {
+            return buildPreviewResponse(currentUserId, context, flightEligibility, limit);
         }
 
-        boolean hasNext = window.size() > limit;
-        List<TravellerSummary> page = hasNext ? List.copyOf(window.subList(0, limit)) : List.copyOf(window);
+        long cacheStart = System.nanoTime();
+        MembershipLookupResult lookup = caches.loadMembership(context.flightId(), context.revision());
+        metrics.recordFlightCache(System.nanoTime() - cacheStart);
+
+        if (lookup instanceof MembershipClosed closed) {
+            return closedResponse(limit, closed.eligibility());
+        }
+
+        List<TravelIntention> viewerIntentions = loadViewerIntentions(context.viewerItineraryId());
+
+        if (lookup instanceof MembershipOversized) {
+            return executeOversizedFallback(
+                    currentUserId,
+                    context,
+                    flightEligibility,
+                    viewerIntentions,
+                    viewerInterests,
+                    flightNumber,
+                    departureDate,
+                    origin,
+                    destination,
+                    limit,
+                    afterUserId,
+                    attempt);
+        }
+
+        MembershipHit hit = (MembershipHit) lookup;
+        if (hit.snapshot().revision() != context.revision() && attempt == 0) {
+            metrics.recordRevisionRetry();
+            return executeDiscover(
+                    currentUserId, viewerInterests, flightNumber, departureDate, origin, destination,
+                    limit, afterUserId, 1);
+        }
+
+        List<CandidateMembership> eligible = new ArrayList<>(hit.snapshot().candidates().size());
+        for (CandidateMembership candidate : hit.snapshot().candidates()) {
+            if (!currentUserId.equals(candidate.userId())) {
+                eligible.add(candidate);
+            }
+        }
+        int totalVisible = eligible.size();
+        if (eligible.isEmpty()) {
+            if (afterUserId != null) {
+                metrics.recordStaleCursor();
+                throw staleCursorFailure();
+            }
+            return revalidateAndReturn(
+                    currentUserId,
+                    flightNumber,
+                    departureDate,
+                    origin,
+                    destination,
+                    context,
+                    flightEligibility,
+                    viewerInterests,
+                    limit,
+                    afterUserId,
+                    attempt,
+                    new TravellerDiscoveryResponse(
+                            List.of(),
+                            limit,
+                            false,
+                            null,
+                            true,
+                            flightEligibility.discoveryClosesAt(),
+                            flightEligibility.cutoffBasis(),
+                            ViewerAccess.FULL,
+                            0));
+        }
+
+        List<UUID> candidateIds = eligible.stream().map(CandidateMembership::userId).toList();
+        long profileStart = System.nanoTime();
+        Map<UUID, CandidateProfile> profilesById = caches.getProfiles(candidateIds);
+        metrics.recordProfileHydration(System.nanoTime() - profileStart);
+
+        RankingOutput output = ranking.rank(eligible, profilesById, viewerIntentions, viewerInterests);
+        metrics.recordRanking(output.scoringNanos());
+        metrics.recordSorting(output.sortingNanos());
+
+        List<RankedCandidate> ranked = output.ranked();
+        int startIndex = 0;
+        if (afterUserId != null) {
+            int anchorIdx = -1;
+            for (int i = 0; i < ranked.size(); i++) {
+                if (afterUserId.equals(ranked.get(i).membership().userId())) {
+                    anchorIdx = i;
+                    break;
+                }
+            }
+            if (anchorIdx < 0) {
+                metrics.recordStaleCursor();
+                throw staleCursorFailure();
+            }
+            startIndex = anchorIdx + 1;
+        }
+
+        int endIndex = Math.min(startIndex + limit, ranked.size());
+        boolean hasNext = endIndex < ranked.size();
+        List<TravellerSummary> page = new ArrayList<>(Math.max(0, endIndex - startIndex));
+        for (int i = startIndex; i < endIndex; i++) {
+            page.add(TravellerRankingService.toSummary(ranked.get(i)));
+        }
         UUID nextCursor = hasNext && !page.isEmpty() ? page.getLast().userId() : null;
-        return new TravellerDiscoveryResponse(page, limit, hasNext, nextCursor);
+
+        TravellerDiscoveryResponse candidateResponse = new TravellerDiscoveryResponse(
+                List.copyOf(page),
+                limit,
+                hasNext,
+                nextCursor,
+                true,
+                flightEligibility.discoveryClosesAt(),
+                flightEligibility.cutoffBasis(),
+                ViewerAccess.FULL,
+                totalVisible);
+
+        return revalidateAndReturn(
+                currentUserId,
+                flightNumber,
+                departureDate,
+                origin,
+                destination,
+                context,
+                flightEligibility,
+                viewerInterests,
+                limit,
+                afterUserId,
+                attempt,
+                candidateResponse);
     }
 
-    private CachedFlightTravellers loadFlightTravellers(
-            String flightNumber, LocalDate departureDate, String origin, String destination) {
-        String key = flightKey(flightNumber, departureDate, origin, destination);
-        Instant now = Instant.now();
-        CachedFlightTravellers cached = cache.get(key);
-        if (cached != null && cached.expiresAt().isAfter(now)) {
-            return cached;
-        }
-        if (cached != null) {
-            cache.remove(key, cached);
-        }
-
-        CachedFlightTravellers loaded = buildCacheEntry(
-                itineraries.findFlightDiscoveryRows(flightNumber, departureDate, origin, destination),
-                now.plus(CACHE_TTL));
-        if (cache.size() >= MAX_CACHE_ENTRIES) {
-            cache.entrySet().removeIf(entry -> !entry.getValue().expiresAt().isAfter(now));
-            if (cache.size() >= MAX_CACHE_ENTRIES) {
-                cache.clear();
+    private TravellerDiscoveryResponse buildPreviewResponse(
+            UUID currentUserId,
+            FlightAndViewer context,
+            TripEligibilityService.TripEligibility flightEligibility,
+            int limit) {
+        int count;
+        var cached = caches.getCachedSnapshotIfFresh(context.flightId(), context.revision());
+        if (cached.isPresent()) {
+            count = 0;
+            for (CandidateMembership candidate : cached.get().candidates()) {
+                if (!currentUserId.equals(candidate.userId())) {
+                    count++;
+                }
             }
+        } else {
+            Integer dbCount = jdbc.queryForObject(
+                    COUNT_ELIGIBLE_EXCLUDING_SELF_SQL, Integer.class, context.flightId(), currentUserId);
+            count = dbCount == null ? 0 : dbCount;
         }
-        cache.put(key, loaded);
-        return loaded;
+        // PREVIEW never accesses profile cache, runs ranking, or returns personal details/cursor.
+        return new TravellerDiscoveryResponse(
+                List.of(),
+                limit,
+                false,
+                null,
+                true,
+                flightEligibility.discoveryClosesAt(),
+                flightEligibility.cutoffBasis(),
+                ViewerAccess.PREVIEW,
+                count);
     }
 
-    public void evictFlight(String flightNumber, LocalDate departureDate, String origin, String destination) {
-        cache.remove(flightKey(flightNumber, departureDate, origin, destination));
+    private TravellerDiscoveryResponse executeOversizedFallback(
+            UUID currentUserId,
+            FlightAndViewer context,
+            TripEligibilityService.TripEligibility flightEligibility,
+            List<TravelIntention> viewerIntentions,
+            List<String> viewerInterests,
+            String flightNumber,
+            LocalDate departureDate,
+            String origin,
+            String destination,
+            int limit,
+            UUID afterUserId,
+            int attempt) {
+        long fallbackStart = System.nanoTime();
+        EnumSet<TravelIntention> viewerIntentionSet = TravellerRankingService.toIntentionSet(viewerIntentions);
+        Set<String> viewerInterestKeys = TravellerRankingService.toNormalizedInterestSet(viewerInterests);
+        String[] intentionCodes = viewerIntentionSet.stream().map(Enum::name).toArray(String[]::new);
+        String[] interestKeys = viewerInterestKeys.toArray(String[]::new);
+
+        record FallbackPayload(OversizedResult result, Map<UUID, CandidateProfile> pageProfiles,
+                               Map<Long, List<TravelIntention>> pageIntentions) {}
+
+        FallbackPayload payload = readOnlyRepeatableTx.execute(status -> {
+            OversizedResult result = runOversizedQuery(
+                    context.flightId(), currentUserId, intentionCodes, interestKeys, afterUserId, limit + 1);
+            if (afterUserId != null && !result.anchorFound()) {
+                return new FallbackPayload(result, Map.of(), Map.of());
+            }
+            List<OversizedRow> pageRows = result.rows().size() > limit
+                    ? result.rows().subList(0, limit)
+                    : result.rows();
+            if (pageRows.isEmpty()) {
+                return new FallbackPayload(result, Map.of(), Map.of());
+            }
+            List<UUID> pageUserIds = pageRows.stream().map(OversizedRow::userId).toList();
+            List<Long> pageItineraryIds = pageRows.stream().map(OversizedRow::itineraryId).toList();
+            Map<UUID, CandidateProfile> profilesFromDb = caches.fetchProfilesFromDb(pageUserIds);
+            Map<Long, List<TravelIntention>> intentionsFromDb = caches.loadIntentionsByItineraryIds(pageItineraryIds);
+            return new FallbackPayload(result, profilesFromDb, intentionsFromDb);
+        });
+        metrics.recordDbFallback(System.nanoTime() - fallbackStart);
+
+        if (payload == null) {
+            return closedResponse(limit, flightEligibility);
+        }
+        OversizedResult result = payload.result();
+        if (afterUserId != null && !result.anchorFound()) {
+            metrics.recordStaleCursor();
+            throw staleCursorFailure();
+        }
+
+        boolean hasNext = result.rows().size() > limit;
+        List<OversizedRow> pageRows = hasNext ? result.rows().subList(0, limit) : result.rows();
+        List<TravellerSummary> page = new ArrayList<>(pageRows.size());
+        for (OversizedRow row : pageRows) {
+            CandidateProfile profile = payload.pageProfiles().get(row.userId());
+            if (profile == null) {
+                continue;
+            }
+            List<TravelIntention> candidateIntentions = TravelIntention.canonicalize(
+                    payload.pageIntentions().getOrDefault(row.itineraryId(), List.of()));
+            List<TravelIntention> sharedIntentions = ranking.computeSharedIntentions(
+                    candidateIntentions, viewerIntentionSet);
+            List<String> sharedInterests = ranking.computeSharedInterests(
+                    profile.interests(), viewerInterestKeys);
+            page.add(new TravellerSummary(
+                    profile.userId(),
+                    profile.name(),
+                    profile.age(),
+                    profile.profession(),
+                    profile.gender(),
+                    profile.pictureUrl(),
+                    row.verificationStatus(),
+                    profile.interests(),
+                    candidateIntentions,
+                    sharedIntentions,
+                    sharedInterests));
+        }
+        UUID nextCursor = hasNext && !page.isEmpty() ? page.getLast().userId() : null;
+
+        TravellerDiscoveryResponse candidateResponse = new TravellerDiscoveryResponse(
+                List.copyOf(page),
+                limit,
+                hasNext,
+                nextCursor,
+                true,
+                flightEligibility.discoveryClosesAt(),
+                flightEligibility.cutoffBasis(),
+                ViewerAccess.FULL,
+                result.totalCount());
+
+        return revalidateAndReturn(
+                currentUserId,
+                flightNumber,
+                departureDate,
+                origin,
+                destination,
+                context,
+                flightEligibility,
+                viewerInterests,
+                limit,
+                afterUserId,
+                attempt,
+                candidateResponse);
     }
 
-    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
-    void onProfileUpdated(ProfileUpdatedEvent event) {
-        UUID userId = event.userId();
-        cache.entrySet().removeIf(entry -> entry.getValue().visibleUserIds().contains(userId));
+    private OversizedResult runOversizedQuery(
+            long flightId,
+            UUID viewerUserId,
+            String[] intentionCodes,
+            String[] interestKeys,
+            UUID afterUserId,
+            int limitPlusOne) {
+        int[] totalHolder = {0};
+        boolean[] anchorFoundHolder = {false};
+        List<OversizedRow> rows = new ArrayList<>();
+
+        jdbc.query(
+                (Connection con) -> {
+                    Array sqlIntentions = con.createArrayOf("varchar", intentionCodes);
+                    Array sqlInterests = con.createArrayOf("text", interestKeys);
+                    var ps = con.prepareStatement(OVERSIZED_RANKED_PAGE_SQL);
+                    ps.setLong(1, flightId);
+                    ps.setObject(2, viewerUserId);
+                    ps.setArray(3, sqlIntentions);
+                    ps.setArray(4, sqlInterests);
+                    ps.setObject(5, afterUserId);
+                    ps.setObject(6, afterUserId);
+                    ps.setInt(7, limitPlusOne);
+                    ps.setObject(8, afterUserId);
+                    return ps;
+                },
+                rs -> {
+                    totalHolder[0] = rs.getInt("total_count");
+                    anchorFoundHolder[0] = rs.getBoolean("anchor_found");
+                    UUID userId = rs.getObject("user_id", UUID.class);
+                    if (userId != null) {
+                        rows.add(new OversizedRow(
+                                rs.getLong("itinerary_id"),
+                                userId,
+                                VerificationStatus.valueOf(rs.getString("verification_status")),
+                                rs.getInt("int_cnt"),
+                                rs.getInt("prof_cnt")));
+                    }
+                });
+
+        return new OversizedResult(totalHolder[0], anchorFoundHolder[0], rows);
+    }
+
+    private TravellerDiscoveryResponse revalidateAndReturn(
+            UUID currentUserId,
+            String flightNumber,
+            LocalDate departureDate,
+            String origin,
+            String destination,
+            FlightAndViewer originalContext,
+            TripEligibilityService.TripEligibility originalEligibility,
+            List<String> viewerInterests,
+            int limit,
+            UUID afterUserId,
+            int attempt,
+            TravellerDiscoveryResponse candidateResponse) {
+        long revalStart = System.nanoTime();
+        FlightAndViewer latest = readFlightAndViewer(currentUserId, flightNumber, departureDate, origin, destination);
+        metrics.recordEligibility(System.nanoTime() - revalStart);
+
+        if (latest == null) {
+            return new TravellerDiscoveryResponse(
+                    List.of(), limit, false, null, false, null, null, ViewerAccess.PREVIEW, 0);
+        }
+        TripEligibilityService.TripEligibility latestEligibility = eligibilityService.evaluate(
+                latest.departureDate(), latest.departureAt(), latest.originAirport(), ItineraryStatus.ACTIVE);
+        if (!latestEligibility.discoveryOpen()) {
+            return closedResponse(limit, latestEligibility);
+        }
+        if (!latest.viewerHasFullAccess()) {
+            return buildPreviewResponse(currentUserId, latest, latestEligibility, limit);
+        }
+        if (latest.revision() != originalContext.revision()) {
+            metrics.recordRevisionRetry();
+            if (attempt == 0) {
+                return executeDiscover(
+                        currentUserId, viewerInterests, flightNumber, departureDate, origin, destination,
+                        limit, afterUserId, 1);
+            }
+            // On repeated concurrent revision churn, return a consistent DB-ranked snapshot instead of looping.
+            List<TravelIntention> viewerIntentions = loadViewerIntentions(latest.viewerItineraryId());
+            return executeOversizedFallback(
+                    currentUserId, latest, latestEligibility, viewerIntentions, viewerInterests,
+                    flightNumber, departureDate, origin, destination, limit, afterUserId, 2);
+        }
+        return candidateResponse;
+    }
+
+    private FlightAndViewer readFlightAndViewer(
+            UUID viewerUserId, String flightNumber, LocalDate departureDate, String origin, String destination) {
+        List<FlightAndViewer> rows = jdbc.query(
+                SELECT_FLIGHT_AND_VIEWER_SQL,
+                (rs, rowNum) -> {
+                    var dep = rs.getTimestamp("departure_at");
+                    Long itineraryId = rs.getObject("viewer_itinerary_id", Long.class);
+                    String statusRaw = rs.getString("viewer_itinerary_status");
+                    String verRaw = rs.getString("viewer_verification_status");
+                    return new FlightAndViewer(
+                            rs.getLong("flight_id"),
+                            rs.getDate("departure_date").toLocalDate(),
+                            rs.getString("origin_airport"),
+                            dep == null ? null : dep.toInstant(),
+                            rs.getLong("discovery_revision"),
+                            itineraryId,
+                            statusRaw == null ? null : ItineraryStatus.valueOf(statusRaw),
+                            verRaw == null ? null : VerificationStatus.valueOf(verRaw));
+                },
+                viewerUserId,
+                flightNumber,
+                java.sql.Date.valueOf(departureDate),
+                origin,
+                destination);
+        return rows.isEmpty() ? null : rows.getFirst();
+    }
+
+    private List<TravelIntention> loadViewerIntentions(Long itineraryId) {
+        if (itineraryId == null) {
+            return List.of();
+        }
+        List<String> codes = jdbc.queryForList(SELECT_VIEWER_INTENTIONS_SQL, String.class, itineraryId);
+        List<TravelIntention> intentions = new ArrayList<>(codes.size());
+        for (String code : codes) {
+            intentions.add(TravelIntention.valueOf(code));
+        }
+        return TravelIntention.canonicalize(intentions);
+    }
+
+    public void evictFlight(long flightId) {
+        caches.evictFlight(flightId);
     }
 
     public void clearCache() {
-        cache.clear();
+        caches.clearAll();
     }
 
-    private static CachedFlightTravellers buildCacheEntry(
-            List<UserItineraryRepository.TravellerRow> rows, Instant expiresAt) {
-        Map<UUID, UserItineraryRepository.TravellerRow> visibleFirstByUser = new LinkedHashMap<>();
-        Map<UUID, List<String>> interestsByUser = new LinkedHashMap<>();
-        Set<UUID> verifiedActiveUserIds = new HashSet<>();
-
-        for (UserItineraryRepository.TravellerRow row : rows) {
-            if (row.verificationStatus() == VerificationStatus.DOCUMENT_MATCHED
-                    || row.verificationStatus() == VerificationStatus.VERIFIED) {
-                verifiedActiveUserIds.add(row.userId());
-            }
-            if (!row.isVisible()) {
-                continue;
-            }
-            visibleFirstByUser.putIfAbsent(row.userId(), row);
-            List<String> interests = interestsByUser.computeIfAbsent(row.userId(), ignored -> new ArrayList<>());
-            if (row.interest() != null) {
-                interests.add(row.interest());
-            }
-        }
-
-        List<TravellerSummary> summaries = new ArrayList<>(visibleFirstByUser.size());
-        for (var entry : visibleFirstByUser.entrySet()) {
-            UserItineraryRepository.TravellerRow row = entry.getValue();
-            summaries.add(new TravellerSummary(
-                    row.userId(),
-                    row.name(),
-                    row.age(),
-                    row.profession(),
-                    row.gender(),
-                    row.pictureUrl(),
-                    row.verificationStatus(),
-                    List.copyOf(interestsByUser.get(entry.getKey()))));
-        }
-        return new CachedFlightTravellers(
-                List.copyOf(summaries),
-                Set.copyOf(verifiedActiveUserIds),
-                Set.copyOf(visibleFirstByUser.keySet()),
-                expiresAt);
+    private static TravellerDiscoveryResponse closedResponse(
+            int limit, TripEligibilityService.TripEligibility eligibility) {
+        return new TravellerDiscoveryResponse(
+                List.of(),
+                limit,
+                false,
+                null,
+                false,
+                eligibility.discoveryClosesAt(),
+                eligibility.cutoffBasis(),
+                ViewerAccess.CLOSED,
+                0);
     }
 
-    private static String flightKey(String flightNumber, LocalDate departureDate, String origin, String destination) {
-        return flightNumber + "|" + departureDate + "|" + origin + "|" + destination;
+    private static ApiFailure staleCursorFailure() {
+        return ApiFailure.conflict(
+                "DISCOVERY_CURSOR_STALE",
+                "Traveller ordering changed. Refresh discovery from the first page.");
     }
 
     private static String validateAirport(String raw, String field) {

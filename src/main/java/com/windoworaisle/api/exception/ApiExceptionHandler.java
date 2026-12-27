@@ -39,7 +39,14 @@ public class ApiExceptionHandler {
     }
 
     @ExceptionHandler({HttpMessageNotReadableException.class, org.springframework.web.method.annotation.MethodArgumentTypeMismatchException.class})
-    public ResponseEntity<ProblemDetail> malformedRequest() {
+    public ResponseEntity<?> malformedRequest(Exception exception) {
+        Throwable cause = exception.getCause();
+        while (cause != null) {
+            if (cause instanceof ApiFailure apiFailure) {
+                return failure(apiFailure);
+            }
+            cause = cause.getCause();
+        }
         ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.BAD_REQUEST, "Invalid JSON request.");
         problem.setProperty("code", "VALIDATION_ERROR");
         problem.setProperty("message", "Invalid request.");

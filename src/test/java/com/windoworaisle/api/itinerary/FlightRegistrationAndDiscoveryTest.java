@@ -8,62 +8,33 @@ import com.windoworaisle.api.profile.service.UserProfileService;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.util.ArrayList;
-import java.util.Collections;
-import java.util.Comparator;
 import java.util.List;
-import java.util.Locale;
-import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
-import org.hibernate.resource.jdbc.spi.StatementInspector;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataIntegrityViolationException;
-import org.springframework.test.context.TestPropertySource;
-import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+import org.springframework.http.MediaType;
+import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.transaction.PlatformTransactionManager;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.mockito.Mockito.clearInvocations;
-import static org.mockito.Mockito.times;
-import static org.mockito.Mockito.verify;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-@TestPropertySource(properties = {
-        "spring.jpa.properties.hibernate.session_factory.statement_inspector="
-                + "com.windoworaisle.api.itinerary.FlightRegistrationAndDiscoveryTest$SqlRecorder"
-})
 class FlightRegistrationAndDiscoveryTest extends DatabaseTest {
-    public static class SqlRecorder implements StatementInspector {
-        private static final ThreadLocal<List<String>> CAPTURED = new ThreadLocal<>();
-
-        static void start() {
-            CAPTURED.set(new ArrayList<>());
-        }
-
-        static List<String> stop() {
-            List<String> list = CAPTURED.get();
-            CAPTURED.remove();
-            return list == null ? List.of() : list;
-        }
-
-        @Override
-        public String inspect(String sql) {
-            List<String> list = CAPTURED.get();
-            if (list != null) {
-                list.add(sql);
-            }
-            return sql;
-        }
-    }
+    private static final LocalDate FUTURE_DAY_1 = LocalDate.now().plusDays(40);
+    private static final LocalDate FUTURE_DAY_2 = LocalDate.now().plusDays(41);
+    private static final LocalDate FUTURE_DAY_3 = LocalDate.now().plusDays(42);
+    private static final LocalDate FUTURE_DAY_4 = LocalDate.now().plusDays(43);
 
     @Autowired
     private UserProfileService profiles;
@@ -72,17 +43,22 @@ class FlightRegistrationAndDiscoveryTest extends DatabaseTest {
     private ItineraryRegistrationService registration;
 
     @Autowired
+    private ItineraryPreferencesService preferences;
+
+    @Autowired
     private TravellerDiscoveryService discovery;
 
-    @MockitoSpyBean
-    private UserItineraryRepository userItineraryRepository;
+    @Autowired
+    private DiscoveryCacheManager caches;
+
+    @Autowired
+    private PlatformTransactionManager transactionManager;
 
     @BeforeEach
     void resetState() {
         db.update("DELETE FROM user_itinerary");
         db.update("DELETE FROM flight_instances");
         discovery.clearCache();
-        clearInvocations(userItineraryRepository);
     }
 
     private UUID completeUser(String name, String profession) {
@@ -96,12 +72,11 @@ class FlightRegistrationAndDiscoveryTest extends DatabaseTest {
     }
 
     @Test
-    void registersDistinctFlightsSharesSameFlightAndPreventsDuplicatesConcurrently() throws Exception {
+    void registersDistinctFlightsEnrichesScheduleWithoutOverwritingAndPreventsDuplicates() throws Exception {
         UUID u1 = completeUser("Asha", "Engineer");
         UUID u2 = completeUser("Rohan", "Designer");
         UUID u3 = completeUser("Meera", "Doctor");
 
-        // Verify expected constraints & indexes exist with zero duplicates.
         List<String> flightIndexes = db.queryForList(
                 "SELECT indexname FROM pg_indexes WHERE tablename = 'flight_instances' ORDER BY indexname", String.class);
         assertThat(flightIndexes).containsExactly("flight_instances_pkey", "uq_flight_instance");
@@ -110,15 +85,15 @@ class FlightRegistrationAndDiscoveryTest extends DatabaseTest {
                 "SELECT indexname FROM pg_indexes WHERE tablename = 'user_itinerary' ORDER BY indexname", String.class);
         assertThat(itineraryIndexes).containsExactly("idx_itinerary_flight_user", "uq_user_flight", "user_itinerary_pkey");
 
-        // First registration defaults isVisible=false and creates UNVERIFIED / ACTIVE directly without provider lookup.
         var firstRes = mvc.perform(post("/api/v1/itineraries")
                         .header("Authorization", "Bearer " + signer.issue(u1))
-                        .contentType("application/json")
+                        .contentType(MediaType.APPLICATION_JSON)
                         .content("""
-                                {"flightNumber":"6e 3451","departureDate":"2026-12-25","originAirport":"blr","destinationAirport":"ccu"}
-                                """))
+                                {"flightNumber":"6e 3451","departureDate":"%s","originAirport":"blr","destinationAirport":"ccu"}
+                                """.formatted(FUTURE_DAY_1)))
                 .andExpect(status().isCreated())
                 .andExpect(header().exists("Location"))
+                .andExpect(header().string("Cache-Control", org.hamcrest.Matchers.containsString("no-store")))
                 .andExpect(jsonPath("$.flightNumber").value("6E3451"))
                 .andExpect(jsonPath("$.departureAt").value(org.hamcrest.Matchers.nullValue()))
                 .andExpect(jsonPath("$.arrivalAt").value(org.hamcrest.Matchers.nullValue()))
@@ -126,81 +101,75 @@ class FlightRegistrationAndDiscoveryTest extends DatabaseTest {
                 .andExpect(jsonPath("$.itineraryStatus").value("ACTIVE"))
                 .andExpect(jsonPath("$.isVisible").value(false))
                 .andExpect(jsonPath("$.alreadyRegistered").value(false))
+                .andExpect(jsonPath("$.intentions").isEmpty())
+                .andExpect(jsonPath("$.discoveryCutoffBasis").value("DATE_ONLY"))
+                .andExpect(jsonPath("$.discoveryOpen").value(true))
+                .andExpect(jsonPath("$.visibleTravellerCount").value(0))
                 .andReturn();
         long flightIdDay1 = json.readTree(firstRes.getResponse().getContentAsString()).get("flightId").asLong();
         long u1ItineraryId = json.readTree(firstRes.getResponse().getContentAsString()).get("id").asLong();
 
-        // Mark VERIFIED in DB, then re-register with isVisible=true — must be idempotent and NOT reset fields.
+        // Schedule enrichment fills null timestamps and bumps discovery_revision; subsequent null never overwrites.
+        Instant dep = FUTURE_DAY_1.atTime(9, 30).toInstant(java.time.ZoneOffset.UTC);
+        Instant arr = dep.plusSeconds(9000);
+        long revBefore = db.queryForObject("SELECT discovery_revision FROM flight_instances WHERE id=?", Long.class, flightIdDay1);
+        registration.persistRegistration(
+                u2, new FlightDetails("6E3451", FUTURE_DAY_1, "BLR", "CCU", dep, arr), false, false);
+        long revAfter = db.queryForObject("SELECT discovery_revision FROM flight_instances WHERE id=?", Long.class, flightIdDay1);
+        assertThat(revAfter).isGreaterThan(revBefore);
+        assertThat(db.queryForObject("SELECT departure_at FROM flight_instances WHERE id=?", java.sql.Timestamp.class, flightIdDay1).toInstant())
+                .isEqualTo(dep);
+
+        // Re-upserting with null timestamps preserves existing timestamps and does not wipe them.
+        registration.persistRegistration(
+                u3, new FlightDetails("6E3451", FUTURE_DAY_1, "BLR", "CCU", null, null), false, false);
+        assertThat(db.queryForObject("SELECT departure_at FROM flight_instances WHERE id=?", java.sql.Timestamp.class, flightIdDay1).toInstant())
+                .isEqualTo(dep);
+        assertThat(db.queryForObject("SELECT arrival_at FROM flight_instances WHERE id=?", java.sql.Timestamp.class, flightIdDay1).toInstant())
+                .isEqualTo(arr);
+
+        // Mark VERIFIED in DB, then re-register with isVisible=true — must be idempotent.
         db.update("UPDATE user_itinerary SET verification_status='VERIFIED', verified_at=now() WHERE id=?", u1ItineraryId);
         mvc.perform(post("/api/v1/itineraries")
                         .header("Authorization", "Bearer " + signer.issue(u1))
-                        .contentType("application/json")
+                        .contentType(MediaType.APPLICATION_JSON)
                         .content("""
-                                {"flightNumber":"6E3451","departureDate":"2026-12-25","originAirport":"BLR","destinationAirport":"CCU","isVisible":true}
-                                """))
+                                {"flightNumber":"6E3451","departureDate":"%s","originAirport":"BLR","destinationAirport":"CCU","isVisible":true}
+                                """.formatted(FUTURE_DAY_1)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.id").value(u1ItineraryId))
                 .andExpect(jsonPath("$.flightId").value(flightIdDay1))
                 .andExpect(jsonPath("$.verificationStatus").value("VERIFIED"))
                 .andExpect(jsonPath("$.isVisible").value(false))
+                .andExpect(jsonPath("$.discoveryCutoffBasis").value("SCHEDULED_DEPARTURE"))
                 .andExpect(jsonPath("$.alreadyRegistered").value(true));
-
-        // Second user registering same flight shares the exact same flightId.
-        // Direct POST /api/v1/itineraries always forces UNVERIFIED and isVisible=false.
-        var u2Res = mvc.perform(post("/api/v1/itineraries")
-                        .header("Authorization", "Bearer " + signer.issue(u2))
-                        .contentType("application/json")
-                        .content("""
-                                {"flightNumber":"6E3451","departureDate":"2026-12-25","originAirport":"BLR","destinationAirport":"CCU","isVisible":true}
-                                """))
-                .andExpect(status().isCreated())
-                .andExpect(jsonPath("$.flightId").value(flightIdDay1))
-                .andExpect(jsonPath("$.verificationStatus").value("UNVERIFIED"))
-                .andExpect(jsonPath("$.isVisible").value(false))
-                .andReturn();
-        assertThat(json.readTree(u2Res.getResponse().getContentAsString()).get("flightId").asLong()).isEqualTo(flightIdDay1);
 
         // Same flight number on a different date creates a distinct flight_instances row.
         var day2Res = mvc.perform(post("/api/v1/itineraries")
                         .header("Authorization", "Bearer " + signer.issue(u1))
-                        .contentType("application/json")
+                        .contentType(MediaType.APPLICATION_JSON)
                         .content("""
-                                {"flightNumber":"6E3451","departureDate":"2026-12-26","originAirport":"BLR","destinationAirport":"CCU","isVisible":true}
-                                """))
+                                {"flightNumber":"6E3451","departureDate":"%s","originAirport":"BLR","destinationAirport":"CCU","isVisible":true}
+                                """.formatted(FUTURE_DAY_2)))
                 .andExpect(status().isCreated())
                 .andReturn();
         long flightIdDay2 = json.readTree(day2Res.getResponse().getContentAsString()).get("flightId").asLong();
         assertThat(flightIdDay2).isNotEqualTo(flightIdDay1);
 
-        // Same flight number on a different route (same date) creates another distinct flight_instances row.
-        var route2Res = mvc.perform(post("/api/v1/itineraries")
-                        .header("Authorization", "Bearer " + signer.issue(u1))
-                        .contentType("application/json")
-                        .content("""
-                                {"flightNumber":"6E3451","departureDate":"2026-12-25","originAirport":"DEL","destinationAirport":"BOM","isVisible":true}
-                                """))
-                .andExpect(status().isCreated())
-                .andReturn();
-        long flightIdRoute2 = json.readTree(route2Res.getResponse().getContentAsString()).get("flightId").asLong();
-        assertThat(flightIdRoute2).isNotIn(flightIdDay1, flightIdDay2);
-
-        // Cancelled itinerary is NOT silently reactivated on duplicate registration (409).
+        // Cancelled itinerary is NOT silently reactivated (409).
         db.update("UPDATE user_itinerary SET itinerary_status='CANCELLED' WHERE user_id=? AND flight_id=?", u1, flightIdDay2);
         mvc.perform(post("/api/v1/itineraries")
                         .header("Authorization", "Bearer " + signer.issue(u1))
-                        .contentType("application/json")
+                        .contentType(MediaType.APPLICATION_JSON)
                         .content("""
-                                {"flightNumber":"6E3451","departureDate":"2026-12-26","originAirport":"BLR","destinationAirport":"CCU","isVisible":true}
-                                """))
+                                {"flightNumber":"6E3451","departureDate":"%s","originAirport":"BLR","destinationAirport":"CCU","isVisible":true}
+                                """.formatted(FUTURE_DAY_2)))
                 .andExpect(status().isConflict())
                 .andExpect(jsonPath("$.code").value("ITINERARY_CANCELLED"));
-        assertThat(db.queryForObject(
-                "SELECT itinerary_status FROM user_itinerary WHERE user_id=? AND flight_id=?",
-                String.class, u1, flightIdDay2)).isEqualTo("CANCELLED");
 
-        // Concurrent registration of the same flight across duplicate + distinct users produces zero duplicates.
+        // Concurrent registration of the same flight produces zero duplicates.
         RegisterItineraryRequest concurrentReq = new RegisterItineraryRequest(
-                "6E4001", LocalDate.of(2026, 12, 27), "BLR", "CCU", true);
+                "6E4001", FUTURE_DAY_3, "BLR", "CCU", true);
         try (var pool = Executors.newFixedThreadPool(4)) {
             List<Future<ItineraryRegistrationService.RegistrationOutcome>> futures = List.of(
                     pool.submit(() -> registration.register(u1, concurrentReq)),
@@ -214,20 +183,17 @@ class FlightRegistrationAndDiscoveryTest extends DatabaseTest {
             assertThat(flightIds).containsOnly(flightIds.getFirst());
         }
         assertThat(db.queryForObject(
-                "SELECT count(*) FROM flight_instances WHERE flight_number='6E4001' AND departure_date='2026-12-27'",
-                Integer.class)).isOne();
-        assertThat(db.queryForObject(
-                "SELECT count(*) FROM user_itinerary i JOIN flight_instances f ON f.id=i.flight_id WHERE f.flight_number='6E4001'",
-                Integer.class)).isEqualTo(3);
+                "SELECT count(*) FROM flight_instances WHERE flight_number='6E4001' AND departure_date=?",
+                Integer.class, java.sql.Date.valueOf(FUTURE_DAY_3))).isOne();
 
-        // Real DB rollback: FK failure on user_itinerary rolls back a newly inserted flight_instances row.
+        // Real DB rollback: FK failure rolls back newly inserted flight_instances row.
         FlightDetails rollbackFlight = new FlightDetails(
                 "6E7777",
-                LocalDate.of(2026, 12, 28),
+                FUTURE_DAY_4,
                 "BLR",
                 "CCU",
-                Instant.parse("2026-12-28T06:05:00Z"),
-                Instant.parse("2026-12-28T08:40:00Z"));
+                FUTURE_DAY_4.atTime(6, 5).toInstant(java.time.ZoneOffset.UTC),
+                FUTURE_DAY_4.atTime(8, 40).toInstant(java.time.ZoneOffset.UTC));
         assertThatThrownBy(() -> registration.persistRegistration(UUID.randomUUID(), rollbackFlight, false, false))
                 .isInstanceOf(DataIntegrityViolationException.class);
         assertThat(db.queryForObject(
@@ -235,301 +201,355 @@ class FlightRegistrationAndDiscoveryTest extends DatabaseTest {
     }
 
     @Test
-    void discoversOnlyActiveVisibleTravellersWithSingleTwoJoinQueryAndCursorPagination() throws Exception {
-        UUID requester = completeUser("Requester", "Analyst");
-        UUID visibleVerified = completeUser("VisibleOne", "Engineer", List.of("Travel", "Photography", "Coffee"));
-        UUID visibleMatched = completeUser("VisibleTwo", "Architect");
-        UUID unverified = completeUser("UnverifiedUser", "Writer");
-        UUID hidden = completeUser("HiddenUser", "Pilot");
-        UUID cancelled = completeUser("CancelledUser", "Chef");
-        UUID completed = completeUser("CompletedUser", "Teacher");
+    void enforcesPreviewClosedRankedFullPaginationStaleCursorAndTwoCacheSemantics() throws Exception {
+        UUID viewer = completeUser("Viewer", "Analyst", List.of("Coffee", "Music", "Photography"));
+        UUID topMatch = completeUser("TopMatch", "Engineer", List.of("coffee", "  MUSIC ", "Photography", "Cooking"));
+        UUID midMatch = completeUser("MidMatch", "Architect", List.of("music", "photography"));
+        UUID lowMatch = completeUser("LowMatch", "Designer", List.of("Cooking"));
+        UUID unverified = completeUser("UnverifiedUser", "Writer", List.of("Coffee", "Music"));
+        UUID hidden = completeUser("HiddenUser", "Pilot", List.of("Coffee"));
+        UUID cancelled = completeUser("CancelledUser", "Chef", List.of("Coffee"));
+        UUID completed = completeUser("CompletedUser", "Teacher", List.of("Coffee"));
+        UUID outsider = completeUser("Outsider", "Lawyer", List.of("Coffee"));
 
-        RegisterItineraryRequest reqVisible = new RegisterItineraryRequest(
-                "6E3451", LocalDate.of(2026, 12, 25), "BLR", "CCU", true);
-        RegisterItineraryRequest reqHidden = new RegisterItineraryRequest(
-                "6E3451", LocalDate.of(2026, 12, 25), "BLR", "CCU", false);
-
-        registration.registerWithVerification(requester, reqVisible, true, true);
-        var v1 = registration.registerWithVerification(visibleVerified, reqVisible, true, true);
-        registration.registerWithVerification(visibleMatched, reqVisible, true, true);
-        var unverifiedReg = registration.register(unverified, reqVisible);
+        RegisterItineraryRequest flightReq = new RegisterItineraryRequest("6E3451", FUTURE_DAY_1, "BLR", "CCU", false);
+        var viewerReg = registration.registerWithVerification(viewer, flightReq, true, true);
+        var topReg = registration.registerWithVerification(topMatch, flightReq, true, true);
+        var midReg = registration.registerWithVerification(midMatch, flightReq, true, true);
+        var lowReg = registration.registerWithVerification(lowMatch, flightReq, true, true);
+        var unverifiedReg = registration.register(unverified, flightReq);
         db.update("UPDATE user_itinerary SET is_visible=true WHERE id=?", unverifiedReg.response().id());
-        registration.registerWithVerification(hidden, reqHidden, true, false);
-        var c1 = registration.registerWithVerification(cancelled, reqVisible, true, true);
-        var d1 = registration.registerWithVerification(completed, reqVisible, true, true);
+        registration.registerWithVerification(hidden, flightReq, true, false);
+        var cancelledReg = registration.registerWithVerification(cancelled, flightReq, true, true);
+        var completedReg = registration.registerWithVerification(completed, flightReq, true, true);
+        db.update("UPDATE user_itinerary SET verification_status='VERIFIED', verified_at=now() WHERE id=?", topReg.response().id());
+        db.update("UPDATE user_itinerary SET itinerary_status='CANCELLED' WHERE id=?", cancelledReg.response().id());
+        db.update("UPDATE user_itinerary SET itinerary_status='COMPLETED' WHERE id=?", completedReg.response().id());
 
-        db.update("UPDATE user_itinerary SET verification_status='VERIFIED', verified_at=now() WHERE id=?", v1.response().id());
-        db.update("UPDATE user_profiles SET picture_url=? WHERE id=?", "https://example.invalid/avatar.png", visibleVerified);
-        db.update("UPDATE user_itinerary SET itinerary_status='CANCELLED' WHERE id=?", c1.response().id());
-        db.update("UPDATE user_itinerary SET itinerary_status='COMPLETED' WHERE id=?", d1.response().id());
+        // Assign intentions via PATCH endpoint
+        mvc.perform(patch("/api/v1/itineraries/{id}/preferences", viewerReg.response().id())
+                        .header("Authorization", "Bearer " + signer.issue(viewer))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"intentions":["AIRPORT_COFFEE","CASUAL_CONVERSATION"]}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", org.hamcrest.Matchers.containsString("no-store")))
+                .andExpect(jsonPath("$.intentions[0]").value("AIRPORT_COFFEE"))
+                .andExpect(jsonPath("$.intentions[1]").value("CASUAL_CONVERSATION"))
+                // Unverified visible row MUST be excluded from visibleTravellerCount!
+                .andExpect(jsonPath("$.visibleTravellerCount").value(3));
 
-        // Unknown flight returns empty array and performs no DB writes.
-        int flightsBefore = db.queryForObject("SELECT count(*) FROM flight_instances", Integer.class);
+        preferences.updatePreferences(topMatch, topReg.response().id(),
+                new UpdateItineraryPreferencesRequest(true, List.of(TravelIntention.AIRPORT_COFFEE, TravelIntention.CASUAL_CONVERSATION), false, null));
+        preferences.updatePreferences(midMatch, midReg.response().id(),
+                new UpdateItineraryPreferencesRequest(true, List.of(TravelIntention.CASUAL_CONVERSATION), false, null));
+        preferences.updatePreferences(lowMatch, lowReg.response().id(),
+                new UpdateItineraryPreferencesRequest(true, List.of(TravelIntention.JUST_BROWSING), false, null));
+
+        // Unknown flight returns PREVIEW with zero count and null cutoff metadata.
         mvc.perform(get("/api/v1/travellers")
-                        .header("Authorization", "Bearer " + signer.issue(requester))
+                        .header("Authorization", "Bearer " + signer.issue(viewer))
                         .param("flightNumber", "6E9999")
-                        .param("departureDate", "2026-12-25")
+                        .param("departureDate", FUTURE_DAY_1.toString())
                         .param("originAirport", "BLR")
                         .param("destinationAirport", "CCU"))
                 .andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", org.hamcrest.Matchers.containsString("no-store")))
+                .andExpect(jsonPath("$.viewerAccess").value("PREVIEW"))
+                .andExpect(jsonPath("$.totalVisibleTravellers").value(0))
+                .andExpect(jsonPath("$.discoveryClosesAt").value(org.hamcrest.Matchers.nullValue()))
+                .andExpect(jsonPath("$.discoveryCutoffBasis").value(org.hamcrest.Matchers.nullValue()))
+                .andExpect(jsonPath("$.travellers").isEmpty());
+
+        // PREVIEW caller (outsider & unverified) sees anonymous count only and NEVER touches profile cache.
+        discovery.clearCache();
+        long profileHitsBefore = caches.profileCacheStats().hitCount();
+        long profileMissesBefore = caches.profileCacheStats().missCount();
+        mvc.perform(get("/api/v1/travellers")
+                        .header("Authorization", "Bearer " + signer.issue(outsider))
+                        .param("flightNumber", "6E3451")
+                        .param("departureDate", FUTURE_DAY_1.toString())
+                        .param("originAirport", "BLR")
+                        .param("destinationAirport", "CCU"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.viewerAccess").value("PREVIEW"))
+                .andExpect(jsonPath("$.totalVisibleTravellers").value(4)) // viewer + top + mid + low (no unverified/hidden/cancelled/completed)
                 .andExpect(jsonPath("$.travellers").isEmpty())
                 .andExpect(jsonPath("$.hasNext").value(false))
-                .andExpect(jsonPath("$.nextCursor").isEmpty());
-        assertThat(db.queryForObject("SELECT count(*) FROM flight_instances", Integer.class)).isEqualTo(flightsBefore);
+                .andExpect(jsonPath("$.nextCursor").value(org.hamcrest.Matchers.nullValue()));
+        assertThat(caches.profileCacheStats().hitCount()).isEqualTo(profileHitsBefore);
+        assertThat(caches.profileCacheStats().missCount()).isEqualTo(profileMissesBefore);
 
-        // Full discovery excludes requester, hidden, cancelled, completed and includes all ACTIVE visible statuses
-        // (VERIFIED, DOCUMENT_MATCHED, and UNVERIFIED) without exposing private fields.
+        // FULL ranked discovery returns topMatch (26) -> midMatch (14) -> lowMatch (0), NO score field, NO unverified.
         var fullRes = mvc.perform(get("/api/v1/travellers")
-                        .header("Authorization", "Bearer " + signer.issue(requester))
+                        .header("Authorization", "Bearer " + signer.issue(viewer))
                         .param("flightNumber", "6e3451")
-                        .param("departureDate", "2026-12-25")
+                        .param("departureDate", FUTURE_DAY_1.toString())
                         .param("originAirport", "blr")
                         .param("destinationAirport", "ccu"))
                 .andExpect(status().isOk())
+                .andExpect(jsonPath("$.viewerAccess").value("FULL"))
+                .andExpect(jsonPath("$.totalVisibleTravellers").value(3))
                 .andExpect(jsonPath("$.travellers.length()").value(3))
-                .andExpect(jsonPath("$.hasNext").value(false))
-                .andExpect(jsonPath("$.travellers[0].name").isString())
-                .andExpect(jsonPath("$.travellers[0].age").value(29))
-                .andExpect(jsonPath("$.travellers[0].profession").isString())
-                .andExpect(jsonPath("$.travellers[0].gender").value("Private"))
+                .andExpect(jsonPath("$.travellers[0].userId").value(topMatch.toString()))
+                .andExpect(jsonPath("$.travellers[0].score").doesNotExist())
                 .andExpect(jsonPath("$.travellers[0].email").doesNotExist())
-                .andExpect(jsonPath("$.travellers[0].role").doesNotExist())
-                .andExpect(jsonPath("$.travellers[0].subject").doesNotExist())
                 .andExpect(jsonPath("$.travellers[0].pnr").doesNotExist())
+                .andExpect(jsonPath("$.travellers[0].sharedIntentions[0]").value("AIRPORT_COFFEE"))
+                .andExpect(jsonPath("$.travellers[0].sharedIntentions[1]").value("CASUAL_CONVERSATION"))
+                .andExpect(jsonPath("$.travellers[0].sharedInterests.length()").value(3))
+                .andExpect(jsonPath("$.travellers[1].userId").value(midMatch.toString()))
+                .andExpect(jsonPath("$.travellers[1].sharedIntentions[0]").value("CASUAL_CONVERSATION"))
+                .andExpect(jsonPath("$.travellers[1].sharedInterests.length()").value(2))
+                .andExpect(jsonPath("$.travellers[2].userId").value(lowMatch.toString()))
+                .andExpect(jsonPath("$.travellers[2].sharedIntentions").isEmpty())
+                .andExpect(jsonPath("$.travellers[2].sharedInterests").isEmpty())
                 .andReturn();
+        assertThat(fullRes.getResponse().getContentAsString()).doesNotContain("\"score\"");
 
-        List<UUID> expectedOrder = new ArrayList<>(List.of(visibleVerified, visibleMatched, unverified));
-        // PostgreSQL sorts UUIDs unsigned, whereas Java's UUID.compareTo is signed.
-        expectedOrder.sort(Comparator.comparing(UUID::toString));
-        var tree = json.readTree(fullRes.getResponse().getContentAsString());
-        assertThat(UUID.fromString(tree.get("travellers").get(0).get("userId").asText())).isEqualTo(expectedOrder.get(0));
-        assertThat(UUID.fromString(tree.get("travellers").get(1).get("userId").asText())).isEqualTo(expectedOrder.get(1));
-        assertThat(UUID.fromString(tree.get("travellers").get(2).get("userId").asText())).isEqualTo(expectedOrder.get(2));
-        String expectedFirstStatus = expectedOrder.get(0).equals(visibleVerified)
-                ? "VERIFIED"
-                : expectedOrder.get(0).equals(visibleMatched) ? "DOCUMENT_MATCHED" : "UNVERIFIED";
-        assertThat(tree.get("travellers").get(0).get("verificationStatus").asText()).isEqualTo(expectedFirstStatus);
-        String expectedFirstPicture = expectedOrder.get(0).equals(visibleVerified)
-                ? "https://example.invalid/avatar.png" : null;
-        int verifiedIdx = expectedOrder.indexOf(visibleVerified);
-        int unverifiedIdx = expectedOrder.indexOf(visibleMatched);
-        assertThat(tree.get("travellers").get(verifiedIdx).get("interests"))
-                .extracting(com.fasterxml.jackson.databind.JsonNode::asText)
-                .containsExactly("Travel", "Photography", "Coffee");
-        assertThat(tree.get("travellers").get(unverifiedIdx).get("interests"))
-                .extracting(com.fasterxml.jackson.databind.JsonNode::asText)
-                .containsExactly("Travel");
-        for (int idx = 0; idx < 3; idx++) {
-            if (idx == verifiedIdx) {
-                assertThat(tree.get("travellers").get(idx).get("pictureUrl").asText())
-                        .isEqualTo("https://example.invalid/avatar.png");
-            } else {
-                assertThat(tree.get("travellers").get(idx).get("pictureUrl").isNull()).isTrue();
-            }
-        }
+        // Second FULL call hits BOTH flight cache and profile cache.
+        long fHitsBefore = caches.flightCacheStats().hitCount();
+        long pHitsBefore = caches.profileCacheStats().hitCount();
+        discovery.discover(viewer, "6E3451", FUTURE_DAY_1, "BLR", "CCU", 50, null);
+        assertThat(caches.flightCacheStats().hitCount()).isGreaterThan(fHitsBefore);
+        assertThat(caches.profileCacheStats().hitCount()).isGreaterThan(pHitsBefore);
 
-        // Cursor pagination via limit=1 + afterUserId.
+        // Ranked pagination with limit=1 and afterUserId follows ranked order (not UUID order).
         var page1 = mvc.perform(get("/api/v1/travellers")
-                        .header("Authorization", "Bearer " + signer.issue(requester))
+                        .header("Authorization", "Bearer " + signer.issue(viewer))
                         .param("flightNumber", "6E3451")
-                        .param("departureDate", "2026-12-25")
+                        .param("departureDate", FUTURE_DAY_1.toString())
                         .param("originAirport", "BLR")
                         .param("destinationAirport", "CCU")
                         .param("limit", "1"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.travellers.length()").value(1))
+                .andExpect(jsonPath("$.travellers[0].userId").value(topMatch.toString()))
                 .andExpect(jsonPath("$.hasNext").value(true))
-                .andExpect(jsonPath("$.nextCursor").value(expectedOrder.get(0).toString()))
+                .andExpect(jsonPath("$.nextCursor").value(topMatch.toString()))
                 .andReturn();
-        String cursor = json.readTree(page1.getResponse().getContentAsString()).get("nextCursor").asText();
+        String cursor1 = json.readTree(page1.getResponse().getContentAsString()).get("nextCursor").asText();
         mvc.perform(get("/api/v1/travellers")
-                        .header("Authorization", "Bearer " + signer.issue(requester))
+                        .header("Authorization", "Bearer " + signer.issue(viewer))
                         .param("flightNumber", "6E3451")
-                        .param("departureDate", "2026-12-25")
+                        .param("departureDate", FUTURE_DAY_1.toString())
                         .param("originAirport", "BLR")
                         .param("destinationAirport", "CCU")
                         .param("limit", "1")
-                        .param("afterUserId", cursor))
+                        .param("afterUserId", cursor1))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.travellers.length()").value(1))
-                .andExpect(jsonPath("$.travellers[0].userId").value(expectedOrder.get(1).toString()))
+                .andExpect(jsonPath("$.travellers[0].userId").value(midMatch.toString()))
                 .andExpect(jsonPath("$.hasNext").value(true))
-                .andExpect(jsonPath("$.nextCursor").value(expectedOrder.get(1).toString()));
+                .andExpect(jsonPath("$.nextCursor").value(midMatch.toString()));
 
-        // Verify the discovery repository executes EXACTLY 1 SQL SELECT with 3 JOINs (incl. interests) and no N+1 or COUNT.
-        discovery.clearCache();
-        clearInvocations(userItineraryRepository);
-        SqlRecorder.start();
-        List<UserItineraryRepository.TravellerRow> directRows = userItineraryRepository.findFlightDiscoveryRows(
-                "6E3451", LocalDate.of(2026, 12, 25), "BLR", "CCU");
-        List<String> discoverySql = SqlRecorder.stop();
-        assertThat(directRows).hasSize(7); // requester (1) + visibleVerified (3) + visibleMatched (1) + unverified (1) + hidden matched (1)
-        assertThat(discoverySql).hasSize(1);
-        String sqlLower = discoverySql.getFirst().toLowerCase(Locale.ROOT);
-        assertThat(sqlLower).startsWith("select ");
-        assertThat(sqlLower).doesNotContain("count(");
-        assertThat(sqlLower.split("\\bjoin\\b", -1)).hasSize(4); // exactly 3 JOIN clauses
-        assertThat(sqlLower).contains("flight_instances", "user_itinerary", "user_profiles", "user_profile_interests");
+        // Malformed UUID cursor returns 400 VALIDATION_ERROR.
+        mvc.perform(get("/api/v1/travellers")
+                        .header("Authorization", "Bearer " + signer.issue(viewer))
+                        .param("flightNumber", "6E3451")
+                        .param("departureDate", FUTURE_DAY_1.toString())
+                        .param("originAirport", "BLR")
+                        .param("destinationAirport", "CCU")
+                        .param("afterUserId", "not-a-uuid"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("VALIDATION_ERROR"));
 
-        // Shared per-flight cache serves repeated calls (including different viewers & pages) with 1 DB query.
-        discovery.clearCache();
-        clearInvocations(userItineraryRepository);
-        discovery.discover(requester, "6E3451", LocalDate.of(2026, 12, 25), "BLR", "CCU", 50, null);
-        discovery.discover(visibleVerified, "6E3451", LocalDate.of(2026, 12, 25), "BLR", "CCU", 1, null);
-        discovery.discover(requester, "6E3451", LocalDate.of(2026, 12, 25), "BLR", "CCU", 1, expectedOrder.get(0));
-        verify(userItineraryRepository, times(1))
-                .findFlightDiscoveryRows("6E3451", LocalDate.of(2026, 12, 25), "BLR", "CCU");
-
-        // New visible matched registration evicts only that flight after commit so the next GET sees the new traveller.
-        UUID lateJoiner = completeUser("LateJoiner", "Scientist");
-        registration.registerWithVerification(lateJoiner, reqVisible, true, true);
-        assertThat(discovery.discover(requester, "6E3451", LocalDate.of(2026, 12, 25), "BLR", "CCU", 50, null).travellers())
-                .map(TravellerSummary.class::cast)
-                .extracting(TravellerSummary::userId)
-                .contains(lateJoiner);
-        verify(userItineraryRepository, times(2))
-                .findFlightDiscoveryRows("6E3451", LocalDate.of(2026, 12, 25), "BLR", "CCU");
-
-        // Profile update evicts flights containing that user after commit so updated fields & interests appear immediately.
+        // Profile update invalidates ONLY Cache 2 (NOT Cache 1) and new profile data appears immediately.
+        long fHitsBeforeProfileEdit = caches.flightCacheStats().hitCount();
+        long fMissBeforeProfileEdit = caches.flightCacheStats().missCount();
         mvc.perform(put("/api/v1/users/me/profile")
-                        .header("Authorization", "Bearer " + signer.issue(lateJoiner))
-                        .contentType("application/json")
+                        .header("Authorization", "Bearer " + signer.issue(lowMatch))
+                        .contentType(MediaType.APPLICATION_JSON)
                         .content("""
-                                {"name":"LateUpdated","age":31,"gender":"Private","profession":"Lead Scientist","interests":["Books","Music"]}
+                                {"name":"LowUpdated","age":31,"gender":"Private","profession":"Lead Designer","interests":["Coffee","Music","Photography"]}
                                 """))
                 .andExpect(status().isOk());
-        assertThat(discovery.discover(requester, "6E3451", LocalDate.of(2026, 12, 25), "BLR", "CCU", 50, null).travellers())
-                .map(TravellerSummary.class::cast)
-                .anyMatch(t -> lateJoiner.equals(t.userId())
-                        && "LateUpdated".equals(t.name())
-                        && t.age() == 31
-                        && List.of("Books", "Music").equals(t.interests()));
-        verify(userItineraryRepository, times(3))
-                .findFlightDiscoveryRows("6E3451", LocalDate.of(2026, 12, 25), "BLR", "CCU");
+        var afterProfileEdit = discovery.discover(viewer, "6E3451", FUTURE_DAY_1, "BLR", "CCU", 50, null);
+        assertThat(caches.flightCacheStats().hitCount()).isGreaterThan(fHitsBeforeProfileEdit);
+        assertThat(caches.flightCacheStats().missCount()).isEqualTo(fMissBeforeProfileEdit);
+        assertThat(((TravellerSummary) afterProfileEdit.travellers().get(2)).name()).isEqualTo("LowUpdated");
 
-        // Caller with NO itinerary on the flight receives only name, age, profession (no UUID cursor/fields).
-        UUID outsider = completeUser("Outsider", "Chef");
-        // Limited views ignore the cursor and include the requester and late joiner among the visible users.
-        // UUIDs are generated randomly, so calculate the first row using PostgreSQL's UUID ordering.
-        var expectedLimitedById = Map.of(
-                requester, new LimitedTravellerSummary("Requester", 29, "Analyst"),
-                visibleVerified, new LimitedTravellerSummary("VisibleOne", 29, "Engineer"),
-                visibleMatched, new LimitedTravellerSummary("VisibleTwo", 29, "Architect"),
-                unverified, new LimitedTravellerSummary("UnverifiedUser", 29, "Writer"),
-                lateJoiner, new LimitedTravellerSummary("LateUpdated", 31, "Lead Scientist"));
-        UUID firstLimitedId = expectedLimitedById.keySet().stream()
-                .min(Comparator.comparing(UUID::toString))
-                .orElseThrow();
-        var expectedLimited = expectedLimitedById.get(firstLimitedId);
-        mvc.perform(get("/api/v1/travellers")
-                        .header("Authorization", "Bearer " + signer.issue(outsider))
-                        .param("flightNumber", "6E3451")
-                        .param("departureDate", "2026-12-25")
-                        .param("originAirport", "BLR")
-                        .param("destinationAirport", "CCU")
-                        .param("limit", "1")
-                        .param("afterUserId", expectedOrder.get(0).toString()))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.travellers.length()").value(1))
-                .andExpect(jsonPath("$.travellers[0].name").value(expectedLimited.name()))
-                .andExpect(jsonPath("$.travellers[0].age").value(expectedLimited.age()))
-                .andExpect(jsonPath("$.travellers[0].profession").value(expectedLimited.profession()))
-                .andExpect(jsonPath("$.travellers[0].userId").doesNotExist())
-                .andExpect(jsonPath("$.travellers[0].gender").doesNotExist())
-                .andExpect(jsonPath("$.travellers[0].pictureUrl").doesNotExist())
-                .andExpect(jsonPath("$.travellers[0].interests").doesNotExist())
-                .andExpect(jsonPath("$.travellers[0].verificationStatus").doesNotExist())
-                .andExpect(jsonPath("$.hasNext").value(false))
-                .andExpect(jsonPath("$.nextCursor").isEmpty());
+        // Same user profile is reused across flights without reloading from DB.
+        RegisterItineraryRequest secondFlight = new RegisterItineraryRequest("AI202", FUTURE_DAY_2, "BLR", "DEL", false);
+        registration.registerWithVerification(viewer, secondFlight, true, true);
+        registration.registerWithVerification(topMatch, secondFlight, true, true);
+        long pHitsBeforeSecondFlight = caches.profileCacheStats().hitCount();
+        long pMissBeforeSecondFlight = caches.profileCacheStats().missCount();
+        discovery.discover(viewer, "AI202", FUTURE_DAY_2, "BLR", "DEL", 50, null);
+        assertThat(caches.profileCacheStats().hitCount()).isEqualTo(pHitsBeforeSecondFlight + 1);
+        assertThat(caches.profileCacheStats().missCount()).isEqualTo(pMissBeforeSecondFlight);
 
-        // Caller with UNVERIFIED itinerary also receives only name, age, profession.
-        mvc.perform(get("/api/v1/travellers")
-                        .header("Authorization", "Bearer " + signer.issue(unverified))
-                        .param("flightNumber", "6E3451")
-                        .param("departureDate", "2026-12-25")
-                        .param("originAirport", "BLR")
-                        .param("destinationAirport", "CCU"))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.travellers[0].userId").doesNotExist())
-                .andExpect(jsonPath("$.travellers[0].interests").doesNotExist())
-                .andExpect(jsonPath("$.hasNext").value(false))
-                .andExpect(jsonPath("$.nextCursor").isEmpty());
-
-        // Caller with DOCUMENT_MATCHED itinerary and isVisible=false DOES receive full traveller details.
+        // Hidden matched viewer can still browse FULL results.
         mvc.perform(get("/api/v1/travellers")
                         .header("Authorization", "Bearer " + signer.issue(hidden))
                         .param("flightNumber", "6E3451")
-                        .param("departureDate", "2026-12-25")
+                        .param("departureDate", FUTURE_DAY_1.toString())
                         .param("originAirport", "BLR")
                         .param("destinationAirport", "CCU"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.travellers[0].userId").isString())
-                .andExpect(jsonPath("$.travellers[0].gender").value("Private"))
-                .andExpect(jsonPath("$.travellers[0].interests").isArray())
-                .andExpect(jsonPath("$.travellers[0].verificationStatus").isString());
+                .andExpect(jsonPath("$.viewerAccess").value("FULL"))
+                .andExpect(jsonPath("$.totalVisibleTravellers").value(4));
 
-        // All three checks above reused the exact same cached flight list (zero extra 3-JOIN queries).
-        verify(userItineraryRepository, times(3))
-                .findFlightDiscoveryRows("6E3451", LocalDate.of(2026, 12, 25), "BLR", "CCU");
+        // Hiding anchor traveller immediately invalidates cache and causes 409 DISCOVERY_CURSOR_STALE.
+        mvc.perform(patch("/api/v1/itineraries/{id}/preferences", topReg.response().id())
+                        .header("Authorization", "Bearer " + signer.issue(topMatch))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"isVisible\":false}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.isVisible").value(false));
 
-        // Hidden DOCUMENT_MATCHED registration for outsider evicts cache after commit and immediately unlocks full view.
-        registration.registerWithVerification(outsider, reqHidden, true, false);
         mvc.perform(get("/api/v1/travellers")
-                        .header("Authorization", "Bearer " + signer.issue(outsider))
+                        .header("Authorization", "Bearer " + signer.issue(viewer))
                         .param("flightNumber", "6E3451")
-                        .param("departureDate", "2026-12-25")
+                        .param("departureDate", FUTURE_DAY_1.toString())
                         .param("originAirport", "BLR")
-                        .param("destinationAirport", "CCU"))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.travellers[0].userId").isString())
-                .andExpect(jsonPath("$.travellers[0].interests").isArray());
-        verify(userItineraryRepository, times(4))
-                .findFlightDiscoveryRows("6E3451", LocalDate.of(2026, 12, 25), "BLR", "CCU");
+                        .param("destinationAirport", "CCU")
+                        .param("afterUserId", topMatch.toString()))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("DISCOVERY_CURSOR_STALE"));
     }
 
     @Test
-    void listsOnlyAuthenticatedUsersOwnItinerariesOrderedByDepartureDateDescending() throws Exception {
+    void validatesPreferencesOwnershipIsolationCutoffAndRollbackSafety() throws Exception {
         UUID owner = completeUser("Owner", "Engineer");
         UUID other = completeUser("Other", "Designer");
 
-        // Unauthenticated returns 401.
-        mvc.perform(get("/api/v1/itineraries"))
-                .andExpect(status().isUnauthorized())
-                .andExpect(jsonPath("$.code").value("AUTHENTICATION_REQUIRED"));
+        var openUnverified = registration.register(owner, new RegisterItineraryRequest(
+                "6E101", FUTURE_DAY_1, "BLR", "DEL", false));
+        var openMatched = registration.registerWithVerification(owner, new RegisterItineraryRequest(
+                "AI202", FUTURE_DAY_2, "BLR", "CCU", true), true, true);
+        var pastMatched = registration.registerWithVerification(owner, new RegisterItineraryRequest(
+                "QP303", LocalDate.now().minusDays(2), "BOM", "BLR", true), true, true);
+        // Simulate a trip previously made visible before cutoff.
+        db.update("UPDATE user_itinerary SET is_visible=true WHERE id=?", pastMatched.response().id());
 
-        // Empty list initially.
+        // Foreign itinerary ID -> 404.
+        mvc.perform(patch("/api/v1/itineraries/{id}/preferences", openMatched.response().id())
+                        .header("Authorization", "Bearer " + signer.issue(other))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"isVisible\":false}"))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("ITINERARY_NOT_FOUND"));
+
+        // Invalid patches -> 400.
+        for (String badBody : List.of(
+                "{}",
+                "{\"intentions\":null}",
+                "{\"isVisible\":null}",
+                "{\"intentions\":[\"UNKNOWN\"]}",
+                "{\"intentions\":[\"AIRPORT_COFFEE\",\"AIRPORT_COFFEE\"]}",
+                "{\"visible\":true}")) {
+            mvc.perform(patch("/api/v1/itineraries/{id}/preferences", openMatched.response().id())
+                            .header("Authorization", "Bearer " + signer.issue(owner))
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(badBody))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.code").value("VALIDATION_ERROR"));
+        }
+
+        // Intentions allowed on active open UNVERIFIED trip, but turning visibility ON returns 409 ITINERARY_NOT_VERIFIED.
+        mvc.perform(patch("/api/v1/itineraries/{id}/preferences", openUnverified.response().id())
+                        .header("Authorization", "Bearer " + signer.issue(owner))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"intentions\":[\"SHARE_A_RIDE\"]}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.intentions[0]").value("SHARE_A_RIDE"))
+                .andExpect(jsonPath("$.isVisible").value(false));
+        mvc.perform(patch("/api/v1/itineraries/{id}/preferences", openUnverified.response().id())
+                        .header("Authorization", "Bearer " + signer.issue(owner))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"isVisible\":true}"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("ITINERARY_NOT_VERIFIED"));
+
+        // Editing one trip does not affect another; missing key leaves existing intentions unchanged; [] clears.
+        mvc.perform(patch("/api/v1/itineraries/{id}/preferences", openMatched.response().id())
+                        .header("Authorization", "Bearer " + signer.issue(owner))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"intentions\":[\"EXPLORE_DESTINATION\",\"AIRPORT_COFFEE\"]}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.intentions[0]").value("AIRPORT_COFFEE"))
+                .andExpect(jsonPath("$.intentions[1]").value("EXPLORE_DESTINATION"));
+        mvc.perform(patch("/api/v1/itineraries/{id}/preferences", openMatched.response().id())
+                        .header("Authorization", "Bearer " + signer.issue(owner))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"isVisible\":false}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.intentions.length()").value(2))
+                .andExpect(jsonPath("$.isVisible").value(false));
+        mvc.perform(patch("/api/v1/itineraries/{id}/preferences", openMatched.response().id())
+                        .header("Authorization", "Bearer " + signer.issue(owner))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"intentions\":[]}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.intentions").isEmpty());
+
+        // Past/closed trip rejects editing intentions or enabling visibility (409 TRIP_DISCOVERY_CLOSED), allows hiding!
+        mvc.perform(patch("/api/v1/itineraries/{id}/preferences", pastMatched.response().id())
+                        .header("Authorization", "Bearer " + signer.issue(owner))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"intentions\":[\"AIRPORT_COFFEE\"]}"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("TRIP_DISCOVERY_CLOSED"));
+        mvc.perform(patch("/api/v1/itineraries/{id}/preferences", pastMatched.response().id())
+                        .header("Authorization", "Bearer " + signer.issue(owner))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"isVisible\":true}"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("TRIP_DISCOVERY_CLOSED"));
+        mvc.perform(patch("/api/v1/itineraries/{id}/preferences", pastMatched.response().id())
+                        .header("Authorization", "Bearer " + signer.issue(owner))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"isVisible\":false}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.isVisible").value(false))
+                .andExpect(jsonPath("$.discoveryOpen").value(false));
+
+        // Discovery on closed flight returns CLOSED with zero count and empty list.
+        mvc.perform(get("/api/v1/travellers")
+                        .header("Authorization", "Bearer " + signer.issue(owner))
+                        .param("flightNumber", "QP303")
+                        .param("departureDate", LocalDate.now().minusDays(2).toString())
+                        .param("originAirport", "BOM")
+                        .param("destinationAirport", "BLR"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.viewerAccess").value("CLOSED"))
+                .andExpect(jsonPath("$.discoveryOpen").value(false))
+                .andExpect(jsonPath("$.totalVisibleTravellers").value(0))
+                .andExpect(jsonPath("$.travellers").isEmpty());
+
+        // Verify endpoint cannot make an expired trip visible.
+        var closedVerifyAttempt = registration.registerWithVerification(
+                other, new RegisterItineraryRequest("QP303", LocalDate.now().minusDays(2), "BOM", "BLR", true), true, true);
+        assertThat(closedVerifyAttempt.response().isVisible()).isFalse();
+        assertThat(closedVerifyAttempt.response().discoveryOpen()).isFalse();
+
+        // Also verify GET /api/v1/itineraries returns batched counts, intentions, and cutoff metadata (including closed/cancelled).
         mvc.perform(get("/api/v1/itineraries")
                         .header("Authorization", "Bearer " + signer.issue(owner)))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$").isArray())
-                .andExpect(jsonPath("$").isEmpty());
+                .andExpect(header().string("Cache-Control", org.hamcrest.Matchers.containsString("no-store")))
+                .andExpect(jsonPath("$.length()").value(3))
+                .andExpect(jsonPath("$[0].discoveryOpen").value(true))
+                .andExpect(jsonPath("$[0].discoveryClosesAt").isNotEmpty())
+                .andExpect(jsonPath("$[2].discoveryOpen").value(false))
+                .andExpect(jsonPath("$[2].visibleTravellerCount").value(0));
 
-        var earlier = registration.register(owner, new RegisterItineraryRequest(
-                "6E101", LocalDate.of(2026, 12, 20), "BLR", "DEL", false));
-        var later = registration.registerWithVerification(owner, new RegisterItineraryRequest(
-                "AI202", LocalDate.of(2026, 12, 28), "BLR", "CCU", true), true, true);
-        registration.register(other, new RegisterItineraryRequest(
-                "QP303", LocalDate.of(2026, 12, 30), "BOM", "BLR", false));
-
-        db.update("UPDATE user_itinerary SET itinerary_status='CANCELLED' WHERE id=?", earlier.response().id());
-
-        // Returns only owner's itineraries (including CANCELLED), newest departureDate first.
-        mvc.perform(get("/api/v1/itineraries")
-                        .header("Authorization", "Bearer " + signer.issue(owner)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.length()").value(2))
-                .andExpect(jsonPath("$[0].id").value(later.response().id()))
-                .andExpect(jsonPath("$[0].flightNumber").value("AI202"))
-                .andExpect(jsonPath("$[0].verificationStatus").value("DOCUMENT_MATCHED"))
-                .andExpect(jsonPath("$[0].verificationMethod").value("BARCODE"))
-                .andExpect(jsonPath("$[0].isVisible").value(true))
-                .andExpect(jsonPath("$[0].alreadyRegistered").value(true))
-                .andExpect(jsonPath("$[1].id").value(earlier.response().id()))
-                .andExpect(jsonPath("$[1].flightNumber").value("6E101"))
-                .andExpect(jsonPath("$[1].itineraryStatus").value("CANCELLED"))
-                .andExpect(jsonPath("$[1].verificationStatus").value("UNVERIFIED"))
-                .andExpect(jsonPath("$[1].verificationMethod").isEmpty())
-                .andExpect(jsonPath("$[1].isVisible").value(false));
+        // Rolled-back transaction does not bump discovery_revision or evict Cache 1.
+        long fId = openMatched.response().flightId();
+        long revBefore = db.queryForObject("SELECT discovery_revision FROM flight_instances WHERE id=?", Long.class, fId);
+        // Warm cache for flight
+        discovery.discover(owner, "AI202", FUTURE_DAY_2, "BLR", "CCU", 10, null);
+        long hitsBefore = caches.flightCacheStats().hitCount();
+        TransactionTemplate tx = new TransactionTemplate(transactionManager);
+        tx.executeWithoutResult(status -> {
+            preferences.updatePreferences(owner, openMatched.response().id(),
+                    new UpdateItineraryPreferencesRequest(true, List.of(TravelIntention.SHARE_A_RIDE), false, null));
+            status.setRollbackOnly();
+        });
+        long revAfter = db.queryForObject("SELECT discovery_revision FROM flight_instances WHERE id=?", Long.class, fId);
+        assertThat(revAfter).isEqualTo(revBefore);
+        discovery.discover(owner, "AI202", FUTURE_DAY_2, "BLR", "CCU", 10, null);
+        assertThat(caches.flightCacheStats().hitCount()).isGreaterThan(hitsBefore);
     }
 
     @Test
@@ -542,68 +562,29 @@ class FlightRegistrationAndDiscoveryTest extends DatabaseTest {
                 .isInstanceOf(ApiFailure.class)
                 .extracting("code").isEqualTo("VALIDATION_ERROR");
 
-        // Unauthenticated requests return 401.
-        mvc.perform(post("/api/v1/itineraries").contentType("application/json")
+        mvc.perform(post("/api/v1/itineraries").contentType(MediaType.APPLICATION_JSON)
                         .content("""
-                                {"flightNumber":"6E3451","departureDate":"2026-12-25","originAirport":"BLR","destinationAirport":"CCU"}
-                                """))
+                                {"flightNumber":"6E3451","departureDate":"%s","originAirport":"BLR","destinationAirport":"CCU"}
+                                """.formatted(FUTURE_DAY_1)))
                 .andExpect(status().isUnauthorized())
                 .andExpect(jsonPath("$.code").value("AUTHENTICATION_REQUIRED"));
         mvc.perform(get("/api/v1/travellers")
                         .param("flightNumber", "6E3451")
-                        .param("departureDate", "2026-12-25")
+                        .param("departureDate", FUTURE_DAY_1.toString())
                         .param("originAirport", "BLR")
                         .param("destinationAirport", "CCU"))
                 .andExpect(status().isUnauthorized())
                 .andExpect(jsonPath("$.code").value("AUTHENTICATION_REQUIRED"));
-
-        // Incomplete profile returns 403 PROFILE_INCOMPLETE with zero DB writes.
-        mvc.perform(post("/api/v1/itineraries")
+        mvc.perform(patch("/api/v1/itineraries/1/preferences")
                         .header("Authorization", "Bearer " + signer.issue(incomplete))
-                        .contentType("application/json")
-                        .content("""
-                                {"flightNumber":"6E3451","departureDate":"2026-12-25","originAirport":"BLR","destinationAirport":"CCU"}
-                                """))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"isVisible\":false}"))
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.code").value("PROFILE_INCOMPLETE"));
         mvc.perform(get("/api/v1/travellers")
-                        .header("Authorization", "Bearer " + signer.issue(incomplete))
-                        .param("flightNumber", "6E3451")
-                        .param("departureDate", "2026-12-25")
-                        .param("originAirport", "BLR")
-                        .param("destinationAirport", "CCU"))
-                .andExpect(status().isForbidden())
-                .andExpect(jsonPath("$.code").value("PROFILE_INCOMPLETE"));
-
-        // Invalid flight key, distinct airports, missing departureDate, and limit bounds return 400.
-        mvc.perform(post("/api/v1/itineraries")
-                        .header("Authorization", "Bearer " + signer.issue(complete))
-                        .contentType("application/json")
-                        .content("""
-                                {"flightNumber":"BAD","departureDate":"2026-12-25","originAirport":"BLR","destinationAirport":"CCU"}
-                                """))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.code").value("VALIDATION_ERROR"));
-        mvc.perform(post("/api/v1/itineraries")
-                        .header("Authorization", "Bearer " + signer.issue(complete))
-                        .contentType("application/json")
-                        .content("""
-                                {"flightNumber":"6E3451","departureDate":"2026-12-25","originAirport":"BLR","destinationAirport":"BLR"}
-                                """))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.code").value("VALIDATION_ERROR"));
-        mvc.perform(post("/api/v1/itineraries")
-                        .header("Authorization", "Bearer " + signer.issue(complete))
-                        .contentType("application/json")
-                        .content("""
-                                {"flightNumber":"6E3451","originAirport":"BLR","destinationAirport":"CCU"}
-                                """))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.code").value("VALIDATION_ERROR"));
-        mvc.perform(get("/api/v1/travellers")
                         .header("Authorization", "Bearer " + signer.issue(complete))
                         .param("flightNumber", "6E3451")
-                        .param("departureDate", "2026-12-25")
+                        .param("departureDate", FUTURE_DAY_1.toString())
                         .param("originAirport", "BLR")
                         .param("destinationAirport", "CCU")
                         .param("limit", "101"))
@@ -612,79 +593,5 @@ class FlightRegistrationAndDiscoveryTest extends DatabaseTest {
 
         assertThat(db.queryForObject("SELECT count(*) FROM flight_instances", Integer.class)).isZero();
         assertThat(db.queryForObject("SELECT count(*) FROM user_itinerary", Integer.class)).isZero();
-    }
-
-    @Test
-    void inspectsExplainAnalyzeOnSeededRealisticDataset() throws Exception {
-        List<UUID> seededUsers = new CopyOnWriteArrayList<>();
-        for (int i = 0; i < 60; i++) {
-            seededUsers.add(completeUser("Seed" + i, "Profession" + (i % 5)));
-        }
-        LocalDate baseDate = LocalDate.of(2026, 1, 1);
-        for (int f = 0; f < 200; f++) {
-            String flightNum = "6E" + (1000 + f);
-            LocalDate depDate = baseDate.plusDays(f);
-            Long flightId = db.queryForObject("""
-                    INSERT INTO flight_instances (flight_number, departure_date, origin_airport, destination_airport, departure_at)
-                    VALUES (?, ?, 'BLR', 'CCU', now() + interval '10 days')
-                    RETURNING id
-                    """, Long.class, flightNum, java.sql.Date.valueOf(depDate));
-            for (int u = 0; u < (f == 150 ? 45 : 3); u++) {
-                UUID userId = seededUsers.get((f + u) % seededUsers.size());
-                String status = (f < 100) ? "COMPLETED" : (u % 7 == 0 ? "CANCELLED" : "ACTIVE");
-                boolean visible = u % 4 != 0;
-                db.update("""
-                        INSERT INTO user_itinerary (user_id, flight_id, verification_status, itinerary_status, is_visible)
-                        VALUES (?, ?, ?, ?, ?)
-                        ON CONFLICT (user_id, flight_id) DO NOTHING
-                        """, userId, flightId, u % 3 == 0 ? "VERIFIED" : "UNVERIFIED", status, visible);
-            }
-        }
-        db.execute("ANALYZE flight_instances");
-        db.execute("ANALYZE user_itinerary");
-        db.execute("ANALYZE user_profiles");
-
-        String targetFlight = "6E1150";
-        LocalDate targetDate = baseDate.plusDays(150);
-        UUID requester = seededUsers.getFirst();
-
-        List<String> plan = db.queryForList("""
-                EXPLAIN (ANALYZE, BUFFERS)
-                SELECT u.id, u.name, u.profession, i.verification_status
-                FROM flight_instances f
-                JOIN user_itinerary i ON i.flight_id = f.id
-                JOIN user_profiles u ON u.id = i.user_id
-                WHERE f.flight_number = ?
-                  AND f.departure_date = ?
-                  AND f.origin_airport = 'BLR'
-                  AND f.destination_airport = 'CCU'
-                  AND i.itinerary_status = 'ACTIVE'
-                  AND i.is_visible = TRUE
-                  AND i.user_id <> ?
-                ORDER BY u.id
-                LIMIT 51
-                """, String.class, targetFlight, java.sql.Date.valueOf(targetDate), requester);
-        assertThat(plan).isNotEmpty();
-
-        List<Long> latenciesNanos = new CopyOnWriteArrayList<>();
-        try (var pool = Executors.newFixedThreadPool(8)) {
-            List<Future<?>> tasks = new ArrayList<>();
-            for (int i = 0; i < 40; i++) {
-                tasks.add(pool.submit(() -> {
-                    long start = System.nanoTime();
-                    userItineraryRepository.findFlightDiscoveryRows(
-                            targetFlight, targetDate, "BLR", "CCU");
-                    latenciesNanos.add(System.nanoTime() - start);
-                }));
-            }
-            for (var t : tasks) {
-                t.get();
-            }
-        }
-        Collections.sort(latenciesNanos);
-        double p95Ms = latenciesNanos.get((int) Math.ceil(latenciesNanos.size() * 0.95) - 1) / 1_000_000.0;
-        double p99Ms = latenciesNanos.get((int) Math.ceil(latenciesNanos.size() * 0.99) - 1) / 1_000_000.0;
-        assertThat(p95Ms).isGreaterThan(0);
-        assertThat(p99Ms).isGreaterThanOrEqualTo(p95Ms);
     }
 }

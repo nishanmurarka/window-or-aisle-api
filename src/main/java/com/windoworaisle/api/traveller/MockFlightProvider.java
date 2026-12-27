@@ -174,16 +174,20 @@ public class MockFlightProvider implements FlightProvider {
     private ObjectNode buildFlightDetails(FlightInstance row, String carrierCode, String flightDigits) {
         AirportDto originInfo = findAirport(row.getOriginAirport());
         AirportDto destInfo = findAirport(row.getDestinationAirport());
-        Instant sortInstant = row.getDepartureAt() != null
-                ? row.getDepartureAt()
-                : row.getDepartureDate().atStartOfDay(ZoneOffset.UTC).toInstant();
-
         ObjectNode root = objectMapper.createObjectNode();
         root.put("flightId", row.getId());
-        root.put("sortTime", sortInstant.toString());
+        if (row.getDepartureAt() != null) {
+            root.put("sortTime", row.getDepartureAt().toString());
+        } else {
+            root.putNull("sortTime");
+        }
 
         ObjectNode schedule = root.putObject("schedule");
-        schedule.put("scheduledDepartureUTC", sortInstant.toString());
+        if (row.getDepartureAt() != null) {
+            schedule.put("scheduledDepartureUTC", row.getDepartureAt().toString());
+        } else {
+            schedule.putNull("scheduledDepartureUTC");
+        }
         if (row.getArrivalAt() != null) {
             schedule.put("scheduledArrivalUTC", row.getArrivalAt().toString());
         } else {

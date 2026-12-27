@@ -41,6 +41,9 @@ public class FlightInstance {
     @Column(name = "arrival_at")
     private Instant arrivalAt;
 
+    @Column(name = "discovery_revision", nullable = false)
+    private long discoveryRevision;
+
     @Column(name = "created_at", nullable = false)
     private Instant createdAt;
 
@@ -71,6 +74,7 @@ public class FlightInstance {
     public String getDestinationAirport() { return destinationAirport; }
     public Instant getDepartureAt() { return departureAt; }
     public Instant getArrivalAt() { return arrivalAt; }
+    public long getDiscoveryRevision() { return discoveryRevision; }
     public Instant getCreatedAt() { return createdAt; }
     public Instant getUpdatedAt() { return updatedAt; }
 }

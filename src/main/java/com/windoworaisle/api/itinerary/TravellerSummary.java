@@ -11,4 +11,7 @@ public record TravellerSummary(
         String gender,
         String pictureUrl,
         VerificationStatus verificationStatus,
-        List<String> interests) implements TravellerView {}
+        List<String> interests,
+        List<TravelIntention> intentions,
+        List<TravelIntention> sharedIntentions,
+        List<String> sharedInterests) implements TravellerView {}

@@ -82,7 +82,7 @@ public class SecurityConfig {
         cors.setAllowedOrigins(trusted);
         cors.setAllowedHeaders(List.of("Authorization","Content-Type","X-XSRF-TOKEN","If-None-Match"));
         cors.setExposedHeaders(List.of("ETag"));
-        cors.setAllowedMethods(List.of("GET","POST","PUT","OPTIONS"));
+        cors.setAllowedMethods(List.of("GET","POST","PUT","PATCH","OPTIONS"));
         cors.setAllowCredentials(true);
         var sources = new UrlBasedCorsConfigurationSource();
         sources.registerCorsConfiguration("/api/**",cors);

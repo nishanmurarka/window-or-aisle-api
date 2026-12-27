@@ -55,8 +55,8 @@ public class TicketVerificationService {
     }
 
     /**
-     * Orchestrates ticket barcode verification outside any database write transaction,
-     * then delegates persistence to {@link ItineraryRegistrationService}.
+     * Orchestrates ticket barcode verification and best-effort schedule resolution outside any
+     * database write transaction, then delegates persistence to {@link ItineraryRegistrationService}.
      * Never logs or returns raw barcode payloads, passenger names, or booking references.
      */
     public VerificationResult verifyAndRegister(
@@ -84,6 +84,10 @@ public class TicketVerificationService {
         MatchDecision decision = evaluateCandidates(payloads, request);
         long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
 
+        // Resolve schedule outside any DB write transaction; provider failures must not break verification.
+        FlightScheduleResolver.ResolvedSchedule resolvedSchedule =
+                registration.resolveScheduleIfMissing(request);
+
         // Log only non-sensitive metadata: never raw barcode text, passenger name, or PNR.
         log.info(
                 "Ticket verification processed: userId={} outcome={} reason={} mismatches={} durationMs={}",
@@ -94,7 +98,8 @@ public class TicketVerificationService {
                 elapsedMs);
 
         boolean matched = decision.outcome() == VerificationOutcome.DOCUMENT_MATCHED;
-        var regOutcome = registration.registerWithVerification(userId, request, matched, matched && requestedVisible);
+        var regOutcome = registration.registerWithVerification(
+                userId, request, resolvedSchedule, matched, matched && requestedVisible);
         VerifyItineraryResponse body = VerifyItineraryResponse.from(
                 regOutcome.response(), decision.outcome(), decision.reasonCode(), decision.mismatchedFields());
         return new VerificationResult(body, regOutcome.created());
@@ -135,7 +140,6 @@ public class TicketVerificationService {
         if (data == null || data.isNull() || data.isEmpty()) {
             throw ApiFailure.invalid("Selected flight was not found in the active flight schedule.");
         }
-        // MockFlightProvider returns an explicit flights array; reject empty schedules without assuming external JSON layout.
         if (data.has("flights") && data.get("flights").isArray() && data.get("flights").isEmpty()) {
             throw ApiFailure.invalid("Selected flight was not found in the active flight schedule.");
         }
@@ -200,7 +204,6 @@ public class TicketVerificationService {
         }
 
         if (uniqueValid.size() > 1) {
-            // Multiple distinct boarding-pass segments detected; never guess or combine partial matches.
             return new MatchDecision(VerificationOutcome.INCONCLUSIVE, "MULTIPLE_CONFLICTING_BARCODES", List.of());
         }
 

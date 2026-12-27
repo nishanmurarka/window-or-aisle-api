@@ -1,7 +1,9 @@
 package com.windoworaisle.api.itinerary;
 
 import com.windoworaisle.api.profile.entity.UserProfile;
+import jakarta.persistence.CollectionTable;
 import jakarta.persistence.Column;
+import jakarta.persistence.ElementCollection;
 import jakarta.persistence.Entity;
 import jakarta.persistence.EnumType;
 import jakarta.persistence.Enumerated;
@@ -16,6 +18,8 @@ import jakarta.persistence.PreUpdate;
 import jakarta.persistence.Table;
 import jakarta.persistence.UniqueConstraint;
 import java.time.Instant;
+import java.util.LinkedHashSet;
+import java.util.Set;
 
 @Entity
 @Table(
@@ -51,6 +55,12 @@ public class UserItinerary {
     @Column(name = "is_visible", nullable = false)
     private boolean isVisible;
 
+    @ElementCollection(fetch = FetchType.LAZY)
+    @CollectionTable(name = "user_itinerary_intentions", joinColumns = @JoinColumn(name = "itinerary_id"))
+    @Enumerated(EnumType.STRING)
+    @Column(name = "intention", nullable = false, length = 32)
+    private Set<TravelIntention> intentions = new LinkedHashSet<>();
+
     @Column(name = "verified_at")
     private Instant verifiedAt;
 
@@ -84,6 +94,7 @@ public class UserItinerary {
     public VerificationMethod getVerificationMethod() { return verificationMethod; }
     public ItineraryStatus getItineraryStatus() { return itineraryStatus; }
     public boolean isVisible() { return isVisible; }
+    public Set<TravelIntention> getIntentions() { return intentions; }
     public Instant getVerifiedAt() { return verifiedAt; }
     public Instant getCreatedAt() { return createdAt; }
     public Instant getUpdatedAt() { return updatedAt; }
