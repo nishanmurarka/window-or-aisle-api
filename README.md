@@ -72,6 +72,7 @@ Flyway applies versioned migrations automatically on startup, and Hibernate runs
 - `V8__nullable_flight_departure_at.sql` — makes `flight_instances.departure_at` nullable so date-only registrations succeed without a timestamp
 - `V9__drop_legacy_itineraries.sql` — drops the retired legacy `itineraries` table (`DROP TABLE IF EXISTS itineraries;`)
 - `V10__itinerary_barcode_verification.sql` — adds nullable `verification_method` (`BARCODE`) and extends `ck_verification_status` with `DOCUMENT_MATCHED`
+- `V11__journey_discovery_and_intentions.sql` — adds `discovery_revision BIGINT NOT NULL DEFAULT 0` on `flight_instances` and `user_itinerary_intentions(itinerary_id, intention)` with allowed-value check constraint
 
 Do not modify migrations already applied to shared environments; add a new versioned migration instead.
 
@@ -119,18 +120,36 @@ Stop the test service with `docker compose --profile test stop test-db`. Automat
 | `PUT` | `/api/v1/users/me/profile` | Create/update authenticated user's profile | Bearer JWT |
 | `GET` | `/api/v1/airports` | Public cached airport directory (`Cache-Control: public, max-age=86400`, content SHA-256 `ETag`, `If-None-Match` → `304`, HTTP compression enabled) | Public |
 | `GET` | `/api/v1/flights/search` | Look up flight details (`airlineCode` + `flightNumber` + `departureDate`) or route options (`originAirport` + `destinationAirport` + `departureDate`) | Public |
-| `GET` | `/api/v1/itineraries` | List the authenticated user's own itineraries across all statuses (`ACTIVE`, `COMPLETED`, `CANCELLED`), ordered by `departureDate DESC, departureAt DESC NULLS LAST, id DESC` | Bearer JWT |
-| `POST` | `/api/v1/itineraries` | Upsert `flight_instances` from date-only request payload and register hidden `UNVERIFIED` `user_itinerary` (`isVisible` forced `false`; duplicate returns `200`, cancelled returns `409`) | Bearer JWT + complete profile |
-| `POST` | `/api/v1/itineraries/verify` | Upload ticket/boarding pass (`multipart/form-data`: `file`, `flightNumber`, `originAirport`, `destinationAirport`, `departureDate`, optional `isVisible=false`), scan barcodes locally (ZXing + PDFBox + Tika), parse single-segment IATA BCBP (`M1`), match the 4 flight fields (ignoring passenger name and PNR), and register/promote via shared service (`DOCUMENT_MATCHED` + `BARCODE` or `UNVERIFIED`) | Bearer JWT + complete profile |
-| `GET` | `/api/v1/travellers?flightNumber=&departureDate=&originAirport=&destinationAirport=&limit=50&afterUserId=` | Discover all visible `ACTIVE` travellers on a flight (three-JOIN query with 5-minute / 1,000-flight cache storing visible travellers plus active verified user IDs, evicted after commit on itinerary inserts/promotions or visible profile updates). Returns full `TravellerSummary` (including `userId`, `gender`, `pictureUrl`, `interests`, `verificationStatus`, and cursor pagination) only if the caller is in the cached verified set for that flight; otherwise returns only `name`, `age`, `profession` (`hasNext=false`, `nextCursor=null`) | Bearer JWT + complete profile |
+| `GET` | `/api/v1/itineraries` | List the authenticated user's own itineraries across all statuses (`ACTIVE`, `COMPLETED`, `CANCELLED`), ordered by `departureDate DESC, departureAt DESC NULLS LAST, id DESC`, enriched with `intentions`, `discoveryClosesAt`, `discoveryCutoffBasis`, `discoveryOpen`, and batched `visibleTravellerCount` (`Cache-Control: private, no-store`) | Bearer JWT |
+| `POST` | `/api/v1/itineraries` | Best-effort schedule resolution outside transaction, upsert `flight_instances`, and register hidden `UNVERIFIED` `user_itinerary` (`isVisible` forced `false`; duplicate returns `200`, cancelled returns `409`) | Bearer JWT + complete profile |
+| `PATCH` | `/api/v1/itineraries/{id}/preferences` | Owner-only partial update for trip-specific `intentions` (up to 6 unique enum codes; `[]` clears) and/or `isVisible` (`false` allowed even after cutoff; `true` requires `ACTIVE`, open, and `DOCUMENT_MATCHED`/`VERIFIED`). Atomically increments `flight_instances.discovery_revision` and invalidates flight membership cache after commit (`Cache-Control: private, no-store`) | Bearer JWT + complete profile |
+| `POST` | `/api/v1/itineraries/verify` | Upload ticket/boarding pass (`multipart/form-data`: `file`, `flightNumber`, `originAirport`, `destinationAirport`, `departureDate`, optional `isVisible=false`), scan barcodes locally (ZXing + PDFBox + Tika), resolve schedule best-effort outside transaction, parse single-segment IATA BCBP (`M1`), match the 4 flight fields (ignoring passenger name and PNR), and register/promote via shared service (`DOCUMENT_MATCHED` + `BARCODE` or `UNVERIFIED`). Cannot make a closed flight visible | Bearer JWT + complete profile |
+| `GET` | `/api/v1/travellers?flightNumber=&departureDate=&originAirport=&destinationAirport=&limit=50&afterUserId=` | Discover eligible (`ACTIVE`, visible, `DOCUMENT_MATCHED`/`VERIFIED`) fellow travellers excluding self using two bounded Caffeine caches (revision-guarded flight membership snapshot expiring no later than `discoveryClosesAt` + reusable profile projections) and a global PostgreSQL CTE fallback for oversized flights. Returns `viewerAccess` (`PREVIEW`, `FULL`, `CLOSED`), `discoveryOpen`, `discoveryClosesAt`, `discoveryCutoffBasis`, `totalVisibleTravellers`. `PREVIEW` returns anonymous count only; `CLOSED` returns empty/zero; `FULL` returns synchronously ranked profiles with `intentions`, `sharedIntentions`, `sharedInterests` (no numeric scores) and ranked-order UUID-anchor pagination (`409 DISCOVERY_CURSOR_STALE` if anchor no longer qualifies). (`Cache-Control: private, no-store`) | Bearer JWT + complete profile |
+
+### Discovery cache & consistency properties
+
+| Property | Default | Purpose |
+| --- | --- | --- |
+| `DISCOVERY_FLIGHT_CACHE_TTL_SECONDS` | `30` | Flight membership snapshot TTL (also capped by `discoveryClosesAt`) |
+| `DISCOVERY_FLIGHT_CACHE_MAX_SIZE` | `1000` | Maximum cached open flights |
+| `DISCOVERY_PROFILE_CACHE_TTL_SECONDS` | `300` | Reusable traveller profile projection TTL |
+| `DISCOVERY_PROFILE_CACHE_MAX_SIZE` | `10000` | Maximum cached profile projections |
+| `DISCOVERY_MAX_CACHED_FLIGHT_CANDIDATES` | `500` | Flights exceeding this count use the global PostgreSQL CTE ranking fallback |
+| `DISCOVERY_PROFILE_BATCH_SIZE` | `200` | Bounded profile DB hydration batch size on cache miss |
+
+Note: Any future database mutation affecting a flight's discovery membership, status, verification, intentions, visibility, or schedule timestamps must increment `flight_instances.discovery_revision` in the same transaction and publish `FlightDiscoveryInvalidationEvent` for after-commit cache eviction. Non-security profile edits may be briefly stale between commit and after-commit eviction of Cache 2; if multiple API replicas are introduced, add cross-replica profile invalidation. For legacy/null `departure_at` rows, cutoff uses start of `departureDate` in the origin airport's reliable IANA timezone (unambiguous single-zone countries) or `UTC+14` otherwise (`DATE_ONLY` basis).
 
 ### Error codes
 
 - `401` `AUTHENTICATION_REQUIRED` — missing/invalid bearer JWT or refresh credential
 - `403` `PROFILE_INCOMPLETE` — profile missing one or more required fields (`missingFields` included)
 - `403` `CSRF_INVALID` — missing/invalid CSRF token or untrusted `Origin` on cookie-authenticated auth POSTs
-- `400` `VALIDATION_ERROR` — invalid request body, itinerary fields, or pagination
+- `400` `VALIDATION_ERROR` — invalid request body, preference patch, malformed UUID cursor, itinerary fields, or pagination
+- `404` `ITINERARY_NOT_FOUND` — itinerary does not exist or is not owned by the caller
 - `409` `ITINERARY_CANCELLED` — prior registration for this flight was cancelled and is not silently reactivated
+- `409` `ITINERARY_NOT_VERIFIED` — ticket details must be matched before enabling discovery visibility
+- `409` `TRIP_DISCOVERY_CLOSED` — discovery has closed for this trip (intentions edits and enabling visibility are rejected; hiding remains allowed)
+- `409` `DISCOVERY_CURSOR_STALE` — pagination anchor user is no longer eligible; restart discovery from page one without `afterUserId`
 - `413` `FILE_TOO_LARGE` — ticket upload exceeds 5 MB or image/PDF page exceeds pixel cap
 - `415` `UNSUPPORTED_FILE_TYPE` — uploaded file content is not PDF, PNG, or JPEG
 - `429` `RATE_LIMITED` — per-user verification attempt limit exceeded
