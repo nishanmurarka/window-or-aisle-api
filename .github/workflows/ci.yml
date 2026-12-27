@@ -82,3 +82,64 @@ jobs:
           printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           trap 'docker logout ghcr.io' EXIT
           docker push "$IMAGE"
+
+  deploy-backend:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: publish-image
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency:
+      group: window-or-aisle-backend-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+      packages: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Authenticate to GCP
+        uses: google-github-actions/auth@v3
+        with:
+          project_id: project-a8b27560-d926-4184-951
+          workload_identity_provider: projects/199581289001/locations/global/workloadIdentityPools/github-pool/providers/github-provider
+          service_account: github-deployer@project-a8b27560-d926-4184-951.iam.gserviceaccount.com
+
+      - name: Set up Google Cloud CLI
+        uses: google-github-actions/setup-gcloud@v3
+
+      - name: Pin verified VM SSH host key
+        run: |
+          instance_id=$(gcloud compute instances describe my-app-server \
+            --project=project-a8b27560-d926-4184-951 \
+            --zone=asia-south1-c --format='value(id)')
+          [[ "$instance_id" =~ ^[0-9]+$ ]]
+          mkdir -p -m 700 "$HOME/.ssh"
+          printf '%s %s\n' "compute.$instance_id" \
+            'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICWg8jnGhGlbxsfWAvEX0TCNC7+NKu36vLnUiKIymLxz' \
+            > "$HOME/.ssh/google_compute_known_hosts"
+          chmod 600 "$HOME/.ssh/google_compute_known_hosts"
+
+      - name: Deploy published image through IAP
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          current=$(git ls-remote --exit-code https://github.com/nishanmurarka/window-or-aisle-api.git refs/heads/main | cut -f1)
+          if [[ "$current" != "$GITHUB_SHA" ]]; then
+            echo 'A newer main commit exists; skipping stale deployment.'
+            exit 0
+          fi
+          # The temporary package-read token is sent as stdin, not a command argument.
+          printf '%s\n' "$GH_TOKEN" | gcloud compute ssh my-app-server \
+            --project=project-a8b27560-d926-4184-951 \
+            --zone=asia-south1-c \
+            --tunnel-through-iap \
+            --ssh-key-expire-after=20m \
+            --strict-host-key-checking=yes \
+            --ssh-flag='-o HostKeyAlgorithms=ssh-ed25519' \
+            --ssh-flag='-T' \
+            --quiet \
+            --command="sudo -n /usr/local/sbin/window-or-aisle-deploy-api '$GITHUB_SHA' '$GITHUB_ACTOR'"
