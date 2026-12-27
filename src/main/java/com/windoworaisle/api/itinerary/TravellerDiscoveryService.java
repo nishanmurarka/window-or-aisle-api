@@ -99,24 +99,26 @@ public class TravellerDiscoveryService {
                 SELECT e.user_id,
                        e.itinerary_id,
                        e.verification_status,
-                       (COALESCE(si.cnt, 0) * 10 + COALESCE(sp.cnt, 0) * 2) AS score
+                       COALESCE(si.cnt, 0) AS int_cnt,
+                       COALESCE(sp.cnt, 0) AS prof_cnt
                 FROM eligible e
                 LEFT JOIN shared_int si ON si.user_id = e.user_id
                 LEFT JOIN shared_prof sp ON sp.user_id = e.user_id
             ),
             anchor AS (
-                SELECT score, user_id FROM scored WHERE user_id = ?::uuid
+                SELECT int_cnt, prof_cnt, user_id FROM scored WHERE user_id = ?::uuid
             ),
             paged AS (
-                SELECT s.user_id, s.itinerary_id, s.verification_status, s.score
+                SELECT s.user_id, s.itinerary_id, s.verification_status, s.int_cnt, s.prof_cnt
                 FROM scored s
                 WHERE ?::uuid IS NULL
                    OR EXISTS (
                        SELECT 1 FROM anchor a
-                       WHERE s.score < a.score
-                          OR (s.score = a.score AND s.user_id > a.user_id)
+                       WHERE s.int_cnt < a.int_cnt
+                          OR (s.int_cnt = a.int_cnt AND s.prof_cnt < a.prof_cnt)
+                          OR (s.int_cnt = a.int_cnt AND s.prof_cnt = a.prof_cnt AND s.user_id > a.user_id)
                    )
-                ORDER BY s.score DESC, s.user_id ASC
+                ORDER BY s.int_cnt DESC, s.prof_cnt DESC, s.user_id ASC
                 LIMIT ?
             )
             SELECT (SELECT COUNT(*)::int FROM eligible) AS total_count,
@@ -124,10 +126,11 @@ public class TravellerDiscoveryService {
                    p.user_id,
                    p.itinerary_id,
                    p.verification_status,
-                   p.score
+                   p.int_cnt,
+                   p.prof_cnt
             FROM (SELECT 1) base
             LEFT JOIN paged p ON TRUE
-            ORDER BY p.score DESC NULLS LAST, p.user_id ASC NULLS LAST
+            ORDER BY p.int_cnt DESC NULLS LAST, p.prof_cnt DESC NULLS LAST, p.user_id ASC NULLS LAST
             """;
 
     private record FlightAndViewer(
@@ -150,7 +153,8 @@ public class TravellerDiscoveryService {
             long itineraryId,
             UUID userId,
             VerificationStatus verificationStatus,
-            int score) {}
+            int intCount,
+            int profCount) {}
 
     private record OversizedResult(
             int totalCount,
@@ -568,7 +572,8 @@ public class TravellerDiscoveryService {
                                 rs.getLong("itinerary_id"),
                                 userId,
                                 VerificationStatus.valueOf(rs.getString("verification_status")),
-                                rs.getInt("score")));
+                                rs.getInt("int_cnt"),
+                                rs.getInt("prof_cnt")));
                     }
                 });
 

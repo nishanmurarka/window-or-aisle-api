@@ -55,11 +55,11 @@ class OversizedDiscoveryFallbackTest extends DatabaseTest {
 
     @Test
     void matchesJavaRankingExactlyForOversizedFlightsIncludingUnicodeWhitespaceAndPagination() {
-        UUID viewer = createTraveller("Viewer", List.of("  café ", "MUSIC", "Photography", "music"));
-        UUID c1 = createTraveller("C1", List.of("CAFÉ", "Music", "Photography", "PHOTOGRAPHY", "Chess"));
-        UUID c2 = createTraveller("C2", List.of("music", "  Photography "));
-        UUID c3 = createTraveller("C3", List.of("Café", "\tmusic\t"));
-        UUID c4 = createTraveller("C4", List.of("Cooking"));
+        UUID viewer = createTraveller("Viewer", List.of("  café ", "MUSIC", "Photography", "music", "Chess", "Books", "Films"));
+        UUID c1 = createTraveller("C1", List.of("CAFÉ"));
+        UUID c2 = createTraveller("C2", List.of("Cooking")); // 1 shared intention, 0 shared interests -> MUST beat c3!
+        UUID c3 = createTraveller("C3", List.of("Café", "\tmusic\t", "Photography", "PHOTOGRAPHY", "Chess", "Books", "Films")); // 0 intentions, 6 shared interests
+        UUID c4 = createTraveller("C4", List.of("MUSIC"));
         UUID c5 = createTraveller("C5", List.of("Hiking"));
 
         RegisterItineraryRequest req = new RegisterItineraryRequest("6E8080", FLIGHT_DATE, "BLR", "CCU", false);
@@ -129,10 +129,13 @@ class OversizedDiscoveryFallbackTest extends DatabaseTest {
                 memberships,
                 profileMap,
                 List.of(TravelIntention.AIRPORT_COFFEE, TravelIntention.CASUAL_CONVERSATION),
-                List.of("  café ", "MUSIC", "Photography", "music"));
+                List.of("  café ", "MUSIC", "Photography", "music", "Chess", "Books", "Films"));
 
         assertThat(sqlCombined.stream().map(TravellerSummary::userId).toList())
                 .isEqualTo(javaRanked.ranked().stream().map(r -> r.membership().userId()).toList());
+        // Strict priority: c1 (2 int) -> c2 (1 int, 0 prof) -> c3 (0 int, 6 prof) -> c4 (0 int, 1 prof) -> c5 (0, 0).
+        assertThat(sqlCombined.stream().map(TravellerSummary::userId).toList())
+                .containsExactly(c1, c2, c3, c4, c5);
         assertThat(sqlCombined.stream().collect(Collectors.toMap(TravellerSummary::userId, TravellerSummary::sharedIntentions)))
                 .isEqualTo(javaRanked.ranked().stream().collect(Collectors.toMap(r -> r.membership().userId(), TravellerRankingService.RankedCandidate::sharedIntentions)));
         assertThat(sqlCombined.stream().collect(Collectors.toMap(TravellerSummary::userId, TravellerSummary::sharedInterests)))

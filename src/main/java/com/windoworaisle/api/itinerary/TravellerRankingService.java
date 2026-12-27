@@ -14,13 +14,15 @@ import org.springframework.stereotype.Service;
 
 /**
  * Pure synchronous relevance ranking service (no DB, network, or async execution).
- * Scores eligible candidates deterministically by shared trip intentions and shared profile interests.
- * Ties break by canonical unsigned UUID string order to match PostgreSQL UUID sorting.
+ * Strict priority order:
+ * <ol>
+ *   <li>Distinct shared trip intentions DESC</li>
+ *   <li>Distinct shared profile interests DESC</li>
+ *   <li>Canonical unsigned UUID string ASC (matches PostgreSQL UUID ordering)</li>
+ * </ol>
  */
 @Service
 public class TravellerRankingService {
-    public static final int INTENTION_WEIGHT = 10;
-    public static final int INTEREST_WEIGHT = 2;
 
     public record CandidateMembership(
             UUID userId,
@@ -41,8 +43,15 @@ public class TravellerRankingService {
             CandidateMembership membership,
             CandidateProfile profile,
             List<TravelIntention> sharedIntentions,
-            List<String> sharedInterests,
-            int score) {}
+            List<String> sharedInterests) {
+        public int sharedIntentionCount() {
+            return sharedIntentions.size();
+        }
+
+        public int sharedInterestCount() {
+            return sharedInterests.size();
+        }
+    }
 
     public record RankingOutput(
             List<RankedCandidate> ranked,
@@ -50,7 +59,8 @@ public class TravellerRankingService {
             long sortingNanos) {}
 
     private static final Comparator<RankedCandidate> RANK_ORDER =
-            Comparator.comparingInt(RankedCandidate::score).reversed()
+            Comparator.comparingInt(RankedCandidate::sharedIntentionCount).reversed()
+                    .thenComparing(Comparator.comparingInt(RankedCandidate::sharedInterestCount).reversed())
                     .thenComparing(candidate -> candidate.membership().userId().toString());
 
     public RankingOutput rank(
@@ -72,9 +82,7 @@ public class TravellerRankingService {
                     candidate.intentions(), viewerIntentionSet);
             List<String> sharedInterests = computeSharedInterests(
                     profile.interests(), viewerInterestKeys);
-            int score = sharedIntentions.size() * INTENTION_WEIGHT
-                    + sharedInterests.size() * INTEREST_WEIGHT;
-            scored.add(new RankedCandidate(candidate, profile, sharedIntentions, sharedInterests, score));
+            scored.add(new RankedCandidate(candidate, profile, sharedIntentions, sharedInterests));
         }
         long sortStart = System.nanoTime();
         scored.sort(RANK_ORDER);
