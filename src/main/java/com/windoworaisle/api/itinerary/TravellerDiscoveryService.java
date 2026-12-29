@@ -78,6 +78,8 @@ public class TravellerDiscoveryService {
                   AND i.is_visible = TRUE
                   AND i.verification_status IN ('DOCUMENT_MATCHED', 'VERIFIED')
                   AND i.user_id <> ?
+                  AND NOT EXISTS (SELECT FROM user_blocks b WHERE
+                      (b.blocker_id,b.blocked_id) IN ((i.user_id,?::uuid),(?::uuid,i.user_id)))
             ),
             shared_int AS (
                 SELECT e.user_id, COUNT(DISTINCT ui.intention)::int AS cnt
@@ -304,8 +306,14 @@ public class TravellerDiscoveryService {
         }
 
         List<CandidateMembership> eligible = new ArrayList<>(hit.snapshot().candidates().size());
+        var membershipIds = hit.snapshot().candidates().stream().map(CandidateMembership::userId).toList();
+        var blockedIds = membershipIds.isEmpty() ? Set.<UUID>of() : Set.copyOf(
+                new org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate(jdbc).queryForList("""
+                    SELECT blocked_id FROM user_blocks WHERE blocker_id=:viewer AND blocked_id IN (:ids)
+                    UNION SELECT blocker_id FROM user_blocks WHERE blocked_id=:viewer AND blocker_id IN (:ids)
+                    """, Map.of("viewer",currentUserId,"ids",membershipIds), UUID.class));
         for (CandidateMembership candidate : hit.snapshot().candidates()) {
-            if (!currentUserId.equals(candidate.userId())) {
+            if (!currentUserId.equals(candidate.userId()) && !blockedIds.contains(candidate.userId())) {
                 eligible.add(candidate);
             }
         }
@@ -555,12 +563,14 @@ public class TravellerDiscoveryService {
                     var ps = con.prepareStatement(OVERSIZED_RANKED_PAGE_SQL);
                     ps.setLong(1, flightId);
                     ps.setObject(2, viewerUserId);
-                    ps.setArray(3, sqlIntentions);
-                    ps.setArray(4, sqlInterests);
-                    ps.setObject(5, afterUserId);
-                    ps.setObject(6, afterUserId);
-                    ps.setInt(7, limitPlusOne);
+                    ps.setObject(3, viewerUserId);
+                    ps.setObject(4, viewerUserId);
+                    ps.setArray(5, sqlIntentions);
+                    ps.setArray(6, sqlInterests);
+                    ps.setObject(7, afterUserId);
                     ps.setObject(8, afterUserId);
+                    ps.setInt(9, limitPlusOne);
+                    ps.setObject(10, afterUserId);
                     return ps;
                 },
                 rs -> {
@@ -622,7 +632,24 @@ public class TravellerDiscoveryService {
                     currentUserId, latest, latestEligibility, viewerIntentions, viewerInterests,
                     flightNumber, departureDate, origin, destination, limit, afterUserId, 2);
         }
-        return candidateResponse;
+        if (candidateResponse.travellers().isEmpty()) return candidateResponse;
+        var travellers = candidateResponse.travellers().stream().map(TravellerSummary.class::cast).toList();
+        var peerIds = travellers.stream().map(TravellerSummary::userId).toList();
+        var states = new HashMap<UUID,String>();
+        new org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate(jdbc).query("""
+            SELECT peer_id, CASE
+                WHEN status='ACTIVE' AND both_eligible AND expires_at>:now THEN 'ACTIVE'
+                WHEN status='PENDING' AND both_eligible AND both_visible AND least(discovery_closes_at,expires_at)>:now
+                THEN CASE WHEN initiator_id=viewer_id THEN 'OUTGOING_PENDING' ELSE 'INCOMING_PENDING' END
+                ELSE 'UNAVAILABLE' END AS relationship
+            FROM chat_inbox WHERE flight_id=:flight AND viewer_id=:viewer AND peer_id IN (:ids) AND purge_at>:now
+            """, Map.of("flight",latest.flightId(),"viewer",currentUserId,"ids",peerIds,
+                    "now",java.sql.Timestamp.from(eligibilityService.now())),
+            (org.springframework.jdbc.core.RowCallbackHandler) rs -> states.put(rs.getObject(1,UUID.class),rs.getString(2)));
+        return new TravellerDiscoveryResponse(travellers.stream()
+                .map(t -> t.withRelationship(states.getOrDefault(t.userId(),"NONE"))).toList(),
+                limit,candidateResponse.hasNext(),candidateResponse.nextCursor(),true,latestEligibility.discoveryClosesAt(),
+                latestEligibility.cutoffBasis(),ViewerAccess.FULL,candidateResponse.totalVisibleTravellers());
     }
 
     private FlightAndViewer readFlightAndViewer(

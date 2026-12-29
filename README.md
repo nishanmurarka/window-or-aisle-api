@@ -1,5 +1,7 @@
 # WindowOrAisle API
 
+[Phase 2A flight messaging API and operator guide](docs/phase-2a-chat.md)
+
 Java 21 Spring Boot backend for WindowOrAisle. Implements Google OpenID Connect login, RS256 JWT access tokens with rotating HttpOnly refresh cookies, CSRF/Origin-protected auth endpoints, passenger profile completion, and atomic itinerary persistence with potential same-flight traveller search.
 
 The HTTP server and PostgreSQL containers bind to the loopback interface (`127.0.0.1`) for local development.

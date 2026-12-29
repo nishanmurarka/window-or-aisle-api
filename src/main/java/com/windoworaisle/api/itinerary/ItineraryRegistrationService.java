@@ -175,6 +175,7 @@ public class ItineraryRegistrationService {
             GROUP BY i.flight_id
             """;
 
+    private final com.windoworaisle.api.chat.ChatSettings chatSettings;
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transactions;
     private final UserProfileService profiles;
@@ -190,7 +191,8 @@ public class ItineraryRegistrationService {
             FlightScheduleResolver scheduleResolver,
             TripEligibilityService eligibilityService,
             DiscoveryCacheManager caches,
-            ApplicationEventPublisher events) {
+            ApplicationEventPublisher events, com.windoworaisle.api.chat.ChatSettings chatSettings) {
+        this.chatSettings = chatSettings;
         this.jdbc = jdbc;
         this.transactions = new TransactionTemplate(transactionManager);
         this.transactions.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
@@ -300,6 +302,13 @@ public class ItineraryRegistrationService {
             // Enforce cutoff server-side even on verification retries or inserts: never make a closed flight visible.
             var eligibility = eligibilityService.evaluate(
                     flight.departureDate(), effectiveDepartureAt, flight.originAirport(), ItineraryStatus.ACTIVE);
+            if (scheduleEnriched) {
+                Instant arrival = flightMeta.arrivalAt() == null ? flight.arrivalAt() : flightMeta.arrivalAt();
+                chatSettings.schedule(eligibility.discoveryClosesAt(), effectiveDepartureAt, arrival)
+                        .shorten(jdbc, flightMeta.flightId());
+                events.publishEvent(com.windoworaisle.api.chat.ChatInvalidationEvent
+                        .flightScheduleChanged(flightMeta.flightId()));
+            }
             boolean effectiveVisible = documentMatched && visible && eligibility.discoveryOpen();
 
             String initialStatus = documentMatched
@@ -352,6 +361,10 @@ public class ItineraryRegistrationService {
             if (evictCache) {
                 // Publish after-commit event so rolled-back transactions never evict caches.
                 events.publishEvent(new FlightDiscoveryInvalidationEvent(flightMeta.flightId()));
+            }
+            if (membershipChanged) {
+                events.publishEvent(com.windoworaisle.api.chat.ChatInvalidationEvent
+                        .itineraryChanged(flightMeta.flightId(), userId));
             }
 
             RawItineraryRow raw = jdbc.queryForObject(

@@ -21,6 +21,18 @@ public class ApiFailure extends RuntimeException {
     public static ApiFailure incomplete(List<String> missing) {
         return new ApiFailure(HttpStatus.FORBIDDEN, "PROFILE_INCOMPLETE", "Complete your profile before searching.", missing);
     }
+    public java.util.UUID existingConversationId;
+    public static ApiFailure conversationExists(java.util.UUID id) {
+        ApiFailure failure = conflict("CONVERSATION_EXISTS", "This conversation already exists.");
+        failure.existingConversationId = id;
+        return failure;
+    }
+    public static ApiFailure chatDisabled() {
+        return new ApiFailure(HttpStatus.SERVICE_UNAVAILABLE, "CHAT_UNAVAILABLE", "Chat is unavailable.", List.of());
+    }
+    public static ApiFailure invalidCursor() {
+        return new ApiFailure(HttpStatus.BAD_REQUEST, "INVALID_CURSOR", "Invalid page cursor.", List.of());
+    }
     public static ApiFailure invalid(String message) {
         return new ApiFailure(HttpStatus.BAD_REQUEST, "VALIDATION_ERROR", message, List.of());
     }

@@ -141,5 +141,14 @@ class OversizedDiscoveryFallbackTest extends DatabaseTest {
         assertThat(sqlCombined.stream().collect(Collectors.toMap(TravellerSummary::userId, TravellerSummary::sharedInterests)))
                 .isEqualTo(javaRanked.ranked().stream().collect(Collectors.toMap(r -> r.membership().userId(), TravellerRankingService.RankedCandidate::sharedInterests)));
         assertThat(flightId).isPositive();
+        db.update("INSERT INTO user_blocks VALUES (?,?,now())",c1,viewer);
+        try {
+            var filtered = discovery.discover(viewer,"6E8080",FLIGHT_DATE,"BLR","CCU",2,null);
+            assertThat(filtered.totalVisibleTravellers()).isEqualTo(4);
+            assertThat(filtered.travellers().stream().map(TravellerSummary.class::cast).map(TravellerSummary::userId))
+                    .containsExactly(c2,c3);
+        } finally {
+            db.update("DELETE FROM user_blocks WHERE blocker_id=? AND blocked_id=?",c1,viewer);
+        }
     }
 }

@@ -81,7 +81,7 @@ public class SecurityConfig {
         var cors = new CorsConfiguration();
         cors.setAllowedOrigins(trusted);
         cors.setAllowedHeaders(List.of("Authorization","Content-Type","X-XSRF-TOKEN","If-None-Match"));
-        cors.setExposedHeaders(List.of("ETag"));
+        cors.setExposedHeaders(List.of("ETag","Retry-After"));
         cors.setAllowedMethods(List.of("GET","POST","PUT","PATCH","OPTIONS"));
         cors.setAllowCredentials(true);
         var sources = new UrlBasedCorsConfigurationSource();
@@ -99,7 +99,10 @@ public class SecurityConfig {
                     }
                 }, org.springframework.web.filter.CorsFilter.class)
                 .authorizeHttpRequests(a -> a.requestMatchers("/api/v1/auth/**","/v3/api-docs/**","/swagger-ui/**","/swagger-ui.html").permitAll()
-                        .requestMatchers(org.springframework.http.HttpMethod.GET, "/api/v1/flights/search", "/api/v1/airports").permitAll()
+                        .requestMatchers(org.springframework.http.HttpMethod.GET, "/api/v1/flights/search", "/api/v1/airports", "/api/v1/ws").permitAll()
+                        .requestMatchers(org.springframework.http.HttpMethod.GET, "/actuator/health", "/actuator/health/liveness", "/actuator/health/readiness").permitAll()
+                        .requestMatchers(org.springframework.http.HttpMethod.GET, "/actuator/metrics", "/actuator/metrics/**").hasRole("ADMIN")
+                        .requestMatchers("/actuator/**").denyAll()
                         .requestMatchers("/api/**").authenticated().anyRequest().denyAll())
                 .exceptionHandling(e -> e.authenticationEntryPoint((q,r,x) -> reject(r,401,"AUTHENTICATION_REQUIRED"))
                         .accessDeniedHandler((q,r,x) -> reject(r,403,
@@ -109,7 +112,7 @@ public class SecurityConfig {
                 .build();
     }
 
-    private static org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationConverter jwtAuthenticationConverter() {
+    public static org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationConverter jwtAuthenticationConverter() {
         var authorities = new org.springframework.security.oauth2.server.resource.authentication.JwtGrantedAuthoritiesConverter();
         authorities.setAuthoritiesClaimName("roles");
         authorities.setAuthorityPrefix("");

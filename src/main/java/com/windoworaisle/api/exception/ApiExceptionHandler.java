@@ -24,7 +24,10 @@ public class ApiExceptionHandler {
         if (!failure.missingFields.isEmpty()) {
             body.put("missingFields", failure.missingFields);
         }
-        return ResponseEntity.status(failure.status).body(body);
+        if (failure.existingConversationId != null) body.put("conversationId", failure.existingConversationId);
+        var response = ResponseEntity.status(failure.status);
+        if (failure.status.value() == 429 || failure.status.value() == 503) response.header("Retry-After", "5");
+        return response.body(body);
     }
     @ExceptionHandler(MethodArgumentNotValidException.class)
     public ResponseEntity<ProblemDetail> invalidFields(MethodArgumentNotValidException exception) {

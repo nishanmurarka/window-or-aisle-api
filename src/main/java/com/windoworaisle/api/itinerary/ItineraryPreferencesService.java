@@ -183,6 +183,10 @@ public class ItineraryPreferencesService {
             jdbc.update(BUMP_FLIGHT_REVISION_SQL, flightId);
             events.publishEvent(new FlightDiscoveryInvalidationEvent(flightId));
         }
+        if (visibilityChanged) {
+            events.publishEvent(com.windoworaisle.api.chat.ChatInvalidationEvent
+                    .visibilityChanged(flightId, userId));
+        }
 
         return registration.loadSingleForUser(userId, itineraryId);
     }
