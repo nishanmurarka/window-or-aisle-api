@@ -21,6 +21,7 @@ import org.springframework.test.context.TestPropertySource;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, useMainMethod = SpringBootTest.UseMainMethod.ALWAYS)
 @TestPropertySource(properties = {
+        "chat.enabled=false",
         "spring.datasource.url=${TEST_DB_URL}",
         "spring.datasource.username=${TEST_DB_USERNAME}",
         "spring.datasource.password=${TEST_DB_PASSWORD}",
@@ -40,7 +41,7 @@ class ChatDisabledAndActuatorTest extends DatabaseTest {
         db.update("INSERT INTO user_profile_interests VALUES (?,0,'Travel')", user);
         String bearer = "Bearer " + signer.issue(user);
 
-        // Chat REST fails closed with 503 + Retry-After + no-store when CHAT_ENABLED defaults to false.
+        // Chat REST fails closed with 503 + Retry-After + no-store when chat.enabled=false.
         mvc.perform(get("/api/v1/conversations").header("Authorization", bearer))
                 .andExpect(status().isServiceUnavailable())
                 .andExpect(header().string("Cache-Control", "no-store"))
