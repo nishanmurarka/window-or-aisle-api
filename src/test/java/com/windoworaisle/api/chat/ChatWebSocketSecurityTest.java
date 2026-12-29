@@ -376,13 +376,12 @@ class ChatWebSocketSecurityTest extends DatabaseTest {
                         .until(() -> !registry.findSubscriptions(sub -> sub.getId().equals("life")).isEmpty());
 
                 chatService.introduce(a, new Introduction(flight, b, UUID.randomUUID(), "Coffee?"));
-                assertThat(sock.nextFrame()).startsWith("MESSAGE").contains("CHAT_CHANGED").doesNotContain("Coffee?");
+                assertGenericChatChanged(sock.nextFrame());
 
                 // Visibility change emits CHAT_CHANGED to connected peer.
                 var hideReq = json.readValue("{\"isVisible\":false}", UpdateItineraryPreferencesRequest.class);
                 preferences.updatePreferences(a, itinA, hideReq);
-                assertThat(sock.nextFrame()).startsWith("MESSAGE").contains("CHAT_CHANGED")
-                        .doesNotContain("visibility").doesNotContain(String.valueOf(flight));
+                assertGenericChatChanged(sock.nextFrame());
 
                 // Missing arrival enriched via ItineraryRegistrationService emits CHAT_CHANGED to participants.
                 db.update("UPDATE flight_instances SET arrival_at=NULL WHERE id=?", flight);
@@ -390,8 +389,7 @@ class ChatWebSocketSecurityTest extends DatabaseTest {
                         java.sql.Timestamp.class, flight).toInstant();
                 ItineraryTestBridge.persistRegistration(registration, a,
                         new FlightDetails("WS271", depDate, "LHR", "DEL", depAt, depAt.plus(Duration.ofHours(5))), true, true);
-                assertThat(sock.nextFrame()).startsWith("MESSAGE").contains("CHAT_CHANGED")
-                        .doesNotContain(String.valueOf(flight));
+                assertGenericChatChanged(sock.nextFrame());
             }
 
             // Oversized STOMP frame (>8 KiB) causes connection close.
@@ -401,5 +399,16 @@ class ChatWebSocketSecurityTest extends DatabaseTest {
                 Awaitility.await().atMost(Duration.ofSeconds(5)).until(sock.ws()::isInputClosed);
             }
         }
+    }
+
+    private void assertGenericChatChanged(String frame) throws Exception {
+        assertThat(frame).startsWith("MESSAGE");
+        int sep = frame.indexOf("\n\n");
+        assertThat(sep).isGreaterThan(0);
+        String body = frame.substring(sep + 2).replace("\0", "").trim();
+        var node = json.readTree(body);
+        assertThat(node.size()).isEqualTo(2);
+        assertThat(node.get("version").asInt()).isEqualTo(1);
+        assertThat(node.get("type").asText()).isEqualTo("CHAT_CHANGED");
     }
 }
