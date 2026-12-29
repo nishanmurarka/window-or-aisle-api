@@ -83,7 +83,7 @@ app:
     validate-schedule: false
 
 chat:
-  enabled: ${CHAT_ENABLED:true}
+  enabled: ${CHAT_ENABLED:false}
   concurrent-requests: ${CHAT_CONCURRENT_REQUESTS:4}
   max-sockets: ${CHAT_MAX_SOCKETS:500}
   tabs: ${CHAT_MAX_TABS_PER_USER:4}
