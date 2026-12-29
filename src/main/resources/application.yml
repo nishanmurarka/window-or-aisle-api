@@ -7,6 +7,9 @@ spring:
     url: ${DB_URL}
     username: ${DB_USERNAME}
     password: ${DB_PASSWORD}
+    hikari:
+      maximum-pool-size: ${DB_POOL_MAX:10}
+      connection-timeout: ${DB_POOL_TIMEOUT_MS:3000}
   jpa:
     hibernate:
       ddl-auto: validate
@@ -32,6 +35,7 @@ spring:
 
 server:
   address: 127.0.0.1
+  forward-headers-strategy: none
   compression:
     enabled: true
     min-response-size: 1024
@@ -39,6 +43,22 @@ server:
   error:
     include-stacktrace: never
     include-message: never
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,metrics
+  endpoint:
+    health:
+      show-details: never
+      probes:
+        enabled: true
+      group:
+        liveness:
+          include: livenessState
+        readiness:
+          include: readinessState,db
 
 app:
   airports:
@@ -61,6 +81,31 @@ app:
     max-concurrent-scans: ${TICKET_VERIFY_MAX_CONCURRENT_SCANS:4}
     rate-limit-per-minute: ${TICKET_VERIFY_RATE_LIMIT_PER_MINUTE:10}
     validate-schedule: false
+
+chat:
+  enabled: ${CHAT_ENABLED:false}
+  concurrent-requests: ${CHAT_CONCURRENT_REQUESTS:4}
+  max-sockets: ${CHAT_MAX_SOCKETS:500}
+  tabs: ${CHAT_MAX_TABS_PER_USER:4}
+  connect-checks: ${CHAT_MAX_CONNECT_CHECKS:4}
+  max-keys: ${CHAT_RATE_LIMIT_MAX_KEYS:20000}
+  trusted-proxies: ${CHAT_TRUSTED_PROXIES:127.0.0.1/32,::1/128}
+  intro-length: ${CHAT_INTRO_LENGTH:300}
+  message-length: ${CHAT_MESSAGE_LENGTH:2000}
+  active-hours: ${CHAT_ACTIVE_HOURS:24}
+  history-days: ${CHAT_HISTORY_DAYS:7}
+  report-days: ${CHAT_REPORT_DAYS:30}
+  intros-per-hour: ${CHAT_INTROS_PER_HOUR:10}
+  intros-per-minute: ${CHAT_INTROS_PER_MINUTE:3}
+  messages-per-minute: ${CHAT_MESSAGES_PER_MINUTE:30}
+  messages-per-second: ${CHAT_MESSAGES_PER_SECOND:5}
+  reads-per-minute: ${CHAT_READS_PER_MINUTE:60}
+  moderation-per-hour: ${CHAT_MODERATION_PER_HOUR:5}
+  upgrades-per-minute: ${CHAT_UPGRADES_PER_MINUTE:60}
+  queue-capacity: ${CHAT_QUEUE_CAPACITY:256}
+  heartbeat-millis: ${CHAT_HEARTBEAT_MILLIS:15000}
+  lock-millis: ${CHAT_LOCK_MILLIS:2000}
+  statement-millis: ${CHAT_STATEMENT_MILLIS:4000}
 
 springdoc:
   api-docs:
